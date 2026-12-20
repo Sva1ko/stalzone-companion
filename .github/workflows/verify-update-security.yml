@@ -1,0 +1,57 @@
+name: Verify update security
+on:
+  push:
+    branches: [security-check-0.2.2]
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  defender:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch exact published update
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: Sva1ko/stalzone-companion
+          run-id: 50592839657
+          name: STALZONE-Companion-Update
+          path: review
+      - name: Verify published installer fingerprint
+        shell: pwsh
+        run: |
+          $path = Resolve-Path "review/STALZONE-Companion-Update.exe"
+          $hash = (Get-FileHash $path -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne "0a2cfd52f5ee1f22b49a3ff55afd347852d1e4cec44b15dd0a41dc1d1d73e055") { throw "Unexpected installer bytes" }
+          $sign = Get-AuthenticodeSignature $path
+          Write-Host "SHA256 verified: $hash"
+          Write-Host "Authenticode status: $($sign.Status)"
+      - name: Check Microsoft Defender and security intelligence
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $status = Get-MpComputerStatus
+          if (!$status.AMServiceEnabled -or !$status.AntivirusEnabled) { throw "Defender is unavailable on this hosted runner; security scan cannot be confirmed" }
+          try { Update-MpSignature -ErrorAction Stop } catch { Write-Warning $_ }
+          $status = Get-MpComputerStatus
+          if (!$status.AntivirusSignatureLastUpdated -or ((Get-Date) - $status.AntivirusSignatureLastUpdated).TotalDays -gt 3) { throw "Defender security intelligence is stale" }
+          $status | Select-Object AMServiceEnabled, AntivirusEnabled, AntivirusSignatureVersion, AntivirusSignatureLastUpdated | Format-List
+      - name: Microsoft Defender custom scan
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $platform = Join-Path $env:ProgramData "Microsoft\Windows Defender\Platform"
+          $mp = Get-ChildItem $platform -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName "MpCmdRun.exe" } | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (!$mp) { $mp = Join-Path $env:ProgramFiles "Windows Defender\MpCmdRun.exe" }
+          if (!(Test-Path $mp)) { throw "Microsoft Defender scanner not found" }
+          $file = (Resolve-Path "review/STALZONE-Companion-Update.exe").Path
+          $scan = & $mp -Scan -ScanType 3 -File $file -DisableRemediation 2>&1
+          $code = $LASTEXITCODE
+          $scan | ForEach-Object { Write-Host $_ }
+          if ($code -ne 0) { throw "Defender scan did not confirm a clean result: exit code $code" }
+          if (!(Test-Path $file)) { throw "Installer was removed or quarantined" }
+          Write-Host "Defender completed the scan without reporting a threat (not a guarantee of absolute safety)."

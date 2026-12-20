@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eframe::egui;
+mod voice;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page { Home, Assistant, Calculator, Auction, Maps, Guide }
@@ -123,18 +124,34 @@ impl StalzoneApp {
     }
 
     fn assistant(&mut self, ui: &mut egui::Ui, panel: egui::Color32, muted: egui::Color32) {
-        Self::card(ui, panel, "STAL — напарник отряда", "Голосовой режим выбран как hybrid: голос + обычный чат. Сейчас это каркас интерфейса; распознавание и озвучка ещё не подключены.");
+        Self::card(ui, panel, "STAL — напарник отряда", "Гибридная схема: локальные команды работают без интернета; сложные ответы будут подключаться через онлайн-сервис. Никаких отдельных установок для пользователя — голосовая модель будет включена в установщик.");
         ui.add_space(14.0);
-        ui.label(egui::RichText::new("БЫСТРЫЕ ТЕМЫ").color(muted).size(11.0).strong());
-        for item in ["С чего начать новичку?", "Как подготовиться к вылазке?", "Как безопаснее продать добычу?"] {
-            if ui.button(item).clicked() { self.note = format!("Подсказка «{item}» будет добавлена в базу знаний."); }
-        }
-        ui.add_space(10.0);
-        ui.label("Сообщение помощнику");
+        ui.label(egui::RichText::new("КОМАНДЫ ДЛЯ ПРОВЕРКИ").color(muted).size(11.0).strong());
+        ui.label("Введи фразу так, как её должен распознать микрофон:");
         ui.text_edit_singleline(&mut self.note);
-        if ui.button("Отправить").clicked() && !self.note.trim().is_empty() {
-            self.note = format!("Запрос сохранён в интерфейсе: {}", self.note.trim());
+        if ui.button("Обработать команду").clicked() && !self.note.trim().is_empty() {
+            match crate::voice::parse_intent(&self.note) {
+                crate::voice::VoiceIntent::SplitLoot { amount, players } => {
+                    if let Some((each, remainder)) = crate::voice::split_evenly(amount, players) {
+                        self.note = format!("Результат: каждому по {each}. Остаток: {remainder}.");
+                        self.page = Page::Calculator;
+                        self.amount = amount.to_string();
+                        self.players = players.to_string();
+                    }
+                }
+                crate::voice::VoiceIntent::Help => {
+                    self.note = "Я умею делить добычу голосовой командой. Например: «СТАЛ, раздели 800000 на двоих».".into();
+                }
+                crate::voice::VoiceIntent::Unknown => {
+                    self.note = "Команду не понял. Попробуй: «СТАЛ, раздели 800000 на двоих».".into();
+                }
+            }
         }
+        ui.add_space(12.0);
+        ui.label(egui::RichText::new("МИКРОФОН И РЕЧЬ").color(muted).size(11.0).strong());
+        ui.label("Модуль распознавания речи и озвучивания ещё подключается. Сейчас готов локальный обработчик русских команд; микрофон не имитируется и не показывает ложный статус.");
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("План: встроенная русская модель распознавания + системный аудиовывод. Все ресурсы будут упакованы в установщик приложения.").size(11.0).color(muted));
     }
 
     fn calculator(&mut self, ui: &mut egui::Ui, panel: egui::Color32, red: egui::Color32, muted: egui::Color32) {

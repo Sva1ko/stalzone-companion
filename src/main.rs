@@ -154,7 +154,7 @@ impl StalzoneApp {
                 (Ok(total), Ok(count)) if count > 0 && count <= 20 => {
                     let each = total / count;
                     let remainder = total % count;
-                    ui.label(egui::RichText::new(format!("{each}").size(32.0).strong().color(red)));
+                    ui.label(egui::RichText::new(format!("{each}")).size(32.0).strong().color(red));
                     ui.label(format!("На каждого игрока • остаток: {remainder}"));
                     if remainder > 0 {
                         ui.label(egui::RichText::new("Остаток можно оставить в общем фонде или распределить вручную.").size(11.0).color(muted));

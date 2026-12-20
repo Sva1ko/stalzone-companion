@@ -2,7 +2,7 @@ use std::{path::Path, sync::{Arc, Mutex}, time::Duration};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum VoiceIntent {
     SplitLoot { amount: u64, players: u64 },
     Help,
@@ -12,7 +12,7 @@ pub enum VoiceIntent {
 use std::sync::{atomic::{AtomicBool, Ordering}, mpsc::Sender};
 use std::time::Instant;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct VoiceSettings {
     pub name: String,
     pub female: bool,
@@ -25,7 +25,7 @@ impl Default for VoiceSettings {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum VoiceEvent {
     Status(String),
     Heard(String),
@@ -54,6 +54,7 @@ fn record_utterance(stop: &AtomicBool, sensitivity: f32, idle: Duration) -> Resu
     let channels = supported.channels() as usize;
     if sample_rate == 0 || channels == 0 { return Err("Недопустимый формат записи.".into()); }
     let config: cpal::StreamConfig = supported.clone().into();
+    let max_buffer=sample_rate.saturating_mul(channels).saturating_mul(2);
     let samples = Arc::new(Mutex::new(Vec::<f32>::new()));
     let buffer = samples.clone();
     let errors = Arc::new(Mutex::new(None::<String>));
@@ -61,13 +62,13 @@ fn record_utterance(stop: &AtomicBool, sensitivity: f32, idle: Duration) -> Resu
     let err_fn = move |err| { if let Ok(mut e) = err_copy.lock() { *e = Some(format!("Микрофон: {err}")); } };
     let stream = match supported.sample_format() {
         cpal::SampleFormat::F32 => device.build_input_stream(&config, move |data: &[f32], _| {
-            if let Ok(mut out) = buffer.lock() { out.extend_from_slice(data); }
+            if let Ok(mut out) = buffer.lock() { let remaining=max_buffer.saturating_sub(out.len());out.extend_from_slice(&data[..data.len().min(remaining)]); }
         }, err_fn, None),
         cpal::SampleFormat::I16 => device.build_input_stream(&config, move |data: &[i16], _| {
-            if let Ok(mut out) = buffer.lock() { out.extend(data.iter().map(|v| *v as f32 / i16::MAX as f32)); }
+            if let Ok(mut out) = buffer.lock() { let remaining=max_buffer.saturating_sub(out.len());out.extend(data.iter().take(remaining).map(|v| *v as f32 / i16::MAX as f32)); }
         }, err_fn, None),
         cpal::SampleFormat::U16 => device.build_input_stream(&config, move |data: &[u16], _| {
-            if let Ok(mut out) = buffer.lock() { out.extend(data.iter().map(|v| (*v as f32 / u16::MAX as f32) * 2.0 - 1.0)); }
+            if let Ok(mut out) = buffer.lock() { let remaining=max_buffer.saturating_sub(out.len());out.extend(data.iter().take(remaining).map(|v| (*v as f32 / u16::MAX as f32) * 2.0 - 1.0)); }
         }, err_fn, None),
         format => return Err(format!("Формат микрофона {format:?} пока не поддерживается.")),
     }.map_err(|e| format!("Не удалось запустить микрофон: {e}"))?;
@@ -190,58 +191,195 @@ pub fn speak(text: &str, settings: &VoiceSettings) -> Result<(), String> {
 pub fn speak(_: &str, _: &VoiceSettings) -> Result<(),String> {
     Err("Автономный голосовой вывод предусмотрен для Windows.".into())
 }
-pub fn launch(settings: VoiceSettings, hands_free: bool, tx: Sender<VoiceEvent>, repaint: eframe::egui::Context) -> Session {
-    let stop = Arc::new(AtomicBool::new(false));
-    let force = Arc::new(AtomicBool::new(false));
-    let (worker_stop, worker_force) = (stop.clone(), force.clone());
-    std::thread::spawn(move || {
-        let send = |event| { let _ = tx.send(event); repaint.request_repaint(); };
-        let report = |event: VoiceEvent| send(event);
-        let run = || -> Result<(), String> {
-            report(VoiceEvent::Status("Загружаю автономное распознавание…".into()));
-            let model = resource_root().join("models/ggml-base.bin");
-            let model = if model.exists() { model } else { resource_root().join("models/ggml-tiny.bin") };
-            let context = WhisperContext::new_with_params(model.to_string_lossy().as_ref(), WhisperContextParameters::default())
-                .map_err(|e| format!("Не удалось загрузить модель распознавания: {e}"))?;
-            let mut active_until: Option<Instant> = None;
-            while !worker_stop.load(Ordering::Relaxed) {
-                let forced = worker_force.swap(false, Ordering::Relaxed);
-                let active = forced || !hands_free || active_until.is_some_and(|t| t > Instant::now());
-                report(VoiceEvent::Status(if active {"Слушаю команду…".into()} else {format!("Жду обращения «{}»", settings.name)}));
-                let Some(audio) = record_utterance(&worker_stop, settings.sensitivity, Duration::from_secs(if active {12} else {30}))? else {
-                    if !hands_free { break; }
-                    active_until = None;
-                    continue;
-                };
-                if worker_stop.load(Ordering::Relaxed) { break; }
-                report(VoiceEvent::Status("Распознаю речь…".into()));
-                let transcript = transcribe(&context, &audio)?;
-                if worker_stop.load(Ordering::Relaxed) { break; }
-                let requested = worker_force.swap(false, Ordering::Relaxed);
-                let woke = has_wake_name(&transcript, &settings.name);
-                if !active && !woke && !requested { continue; }
-                report(VoiceEvent::Heard(transcript.clone()));
-                let intent = parse_intent(&transcript);
-                if woke && intent == VoiceIntent::Unknown && tokens(&transcript).len() <= tokens(&settings.name).len()+1 && hands_free {
-                    report(VoiceEvent::Status("Слушаю тебя".into()));
-                    if let Err(e) = speak("Слушаю тебя.", &settings) { report(VoiceEvent::Error(e)); }
-                    active_until = Some(Instant::now()+Duration::from_secs(16));
-                    continue;
-                }
-                let reply = spoken_reply(&intent);
-                report(VoiceEvent::Reply(intent, reply.clone()));
-                if !worker_stop.load(Ordering::Relaxed) {
-                    if let Err(e) = speak(&reply, &settings) { report(VoiceEvent::Error(e)); }
-                }
-                active_until = None;
-                if !hands_free { break; }
-            }
-            Ok(())
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WorkerConfig { settings: VoiceSettings, hands_free: bool }
+
+fn open_context() -> Result<WhisperContext,String> {
+    let model = resource_root().join("models/ggml-base.bin");
+    let model = if model.exists() { model } else { resource_root().join("models/ggml-tiny.bin") };
+    if !model.is_file() { return Err("Не найдена модель распознавания речи.".into()); }
+    let bytes=std::fs::read(&model).map_err(|e|format!("Не удалось прочитать модель распознавания: {e}"))?;
+    let mut params=WhisperContextParameters::default();
+    params.use_gpu(false);
+    WhisperContext::new_from_buffer_with_params(&bytes,params)
+        .map_err(|e|format!("Не удалось загрузить модель распознавания: {e}"))
+}
+
+fn run_session(settings: VoiceSettings, hands_free: bool, stop: &AtomicBool, force: &AtomicBool, report: &dyn Fn(VoiceEvent)) -> Result<(),String> {
+    report(VoiceEvent::Status("Загружаю автономное распознавание…".into()));
+    let context = open_context()?;
+    let mut active_until: Option<Instant> = None;
+    while !stop.load(Ordering::Relaxed) {
+        let forced = force.swap(false,Ordering::Relaxed);
+        let active = forced || !hands_free || active_until.is_some_and(|t| t > Instant::now());
+        report(VoiceEvent::Status(if active {"Слушаю команду…".into()} else {format!("Жду обращения «{}»", settings.name)}));
+        let Some(audio) = record_utterance(stop,settings.sensitivity,Duration::from_secs(if active {12} else {30}))? else {
+            if !hands_free { break; }
+            active_until = None;
+            continue;
         };
-        if let Err(e) = run() { send(VoiceEvent::Error(e)); }
+        if stop.load(Ordering::Relaxed) { break; }
+        report(VoiceEvent::Status("Распознаю речь…".into()));
+        let transcript = transcribe(&context,&audio)?;
+        if stop.load(Ordering::Relaxed) { break; }
+        let requested = force.swap(false,Ordering::Relaxed);
+        let woke = has_wake_name(&transcript,&settings.name);
+        if !active && !woke && !requested { continue; }
+        report(VoiceEvent::Heard(transcript.clone()));
+        let intent = parse_intent(&transcript);
+        if woke && intent == VoiceIntent::Unknown && tokens(&transcript).len() <= tokens(&settings.name).len()+1 && hands_free {
+            report(VoiceEvent::Status("Слушаю тебя".into()));
+            if let Err(e) = speak("Слушаю тебя.",&settings) { report(VoiceEvent::Error(e)); }
+            active_until = Some(Instant::now()+Duration::from_secs(16));
+            continue;
+        }
+        let reply = spoken_reply(&intent);
+        report(VoiceEvent::Reply(intent,reply.clone()));
+        if !stop.load(Ordering::Relaxed) {
+            if let Err(e) = speak(&reply,&settings) { report(VoiceEvent::Error(e)); }
+        }
+        active_until = None;
+        if !hands_free { break; }
+    }
+    Ok(())
+}
+
+pub fn smoke_test() -> Result<(),String> {
+    let context = open_context()?;
+    let silence = vec![0.0f32;16_000];
+    let _ = transcribe(&context,&silence)?;
+    Ok(())
+}
+
+// The worker process has no GUI. If a native audio/model library aborts, the main window survives.
+pub fn worker_entry() -> i32 {
+    use std::io::{BufRead,Write};
+    let report = |event:VoiceEvent| {
+        if let Ok(line)=serde_json::to_string(&event) {
+            let mut out=std::io::stdout().lock();
+            let _=writeln!(out,"SCVOICE {line}");
+            let _=out.flush();
+        }
+    };
+    let mut line=String::new();
+    if std::io::stdin().read_line(&mut line).is_err() { return 2; }
+    let config:WorkerConfig=match serde_json::from_str(&line) {
+        Ok(value)=>value,
+        Err(_)=>{report(VoiceEvent::Error("Не удалось прочитать параметры голосового модуля.".into()));return 2;}
+    };
+    let stop=Arc::new(AtomicBool::new(false));
+    let force=Arc::new(AtomicBool::new(false));
+    let (reader_stop,reader_force)=(stop.clone(),force.clone());
+    std::thread::spawn(move||{
+        for command in std::io::stdin().lock().lines().map_while(Result::ok) {
+            match command.trim() {
+                "stop"=>{reader_stop.store(true,Ordering::Relaxed);break;}
+                "force"=>reader_force.store(true,Ordering::Relaxed),
+                _=>{}
+            }
+        }
+        reader_stop.store(true,Ordering::Relaxed);
+    });
+    let outcome=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||run_session(config.settings,config.hands_free,&stop,&force,&report)));
+    match outcome {
+        Ok(Ok(()))=>{}
+        Ok(Err(e))=>report(VoiceEvent::Error(format!("Не удалось выполнить голосовую команду: {e}"))),
+        Err(_)=>report(VoiceEvent::Error("Не удалось выполнить голосовую команду: внутренняя ошибка.".into())),
+    }
+    report(VoiceEvent::Stopped);
+    0
+}
+
+#[cfg(windows)]
+fn run_isolated(config: WorkerConfig, stop: Arc<AtomicBool>, force: Arc<AtomicBool>, send: &dyn Fn(VoiceEvent)) -> Result<(),String> {
+    use std::{io::{BufRead,BufReader,Write},os::windows::process::CommandExt,process::{Command,Stdio}};
+    let exe=std::env::current_exe().map_err(|e|e.to_string())?;
+    let mut child=Command::new(exe).arg("--voice-worker").creation_flags(0x08000000)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|e|format!("Не удалось запустить голосовой процесс: {e}"))?;
+    let mut input=child.stdin.take().ok_or("Не удалось открыть канал команд.")?;
+    let stdout=child.stdout.take().ok_or("Не удалось открыть канал ответов.")?;
+    let stderr=child.stderr.take().ok_or("Не удалось открыть журнал диагностики.")?;
+    if let Err(e)=serde_json::to_writer(&mut input,&config).map_err(|e|e.to_string())
+        .and_then(|_|writeln!(input).and_then(|_|input.flush()).map_err(|e|e.to_string())) {
+        let _=child.kill();let _=child.wait();return Err(format!("Не удалось передать настройки: {e}"));
+    }
+    let (tx,rx)=std::sync::mpsc::channel::<VoiceEvent>();
+    let reader=std::thread::spawn(move||{
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(json)=line.strip_prefix("SCVOICE ") {
+                if let Ok(event)=serde_json::from_str(json) { let _=tx.send(event); }
+            }
+        }
+    });
+    // Drain native output without retaining microphone data or recognized words.
+    let err_reader=std::thread::spawn(move||{
+        let mut reader=BufReader::new(stderr);
+        let _=std::io::copy(&mut reader,&mut std::io::sink());
+    });
+    let mut stage=String::from("Запуск голосового процесса");
+    let mut stopping_since:Option<Instant>=None;
+    let mut finished_message=false;
+    let mut handle=|event:VoiceEvent| {
+        match &event {
+            VoiceEvent::Status(s)=>stage=s.clone(),
+            VoiceEvent::Stopped=>{finished_message=true;return;}
+            _=>{}
+        }
+        send(event);
+    };
+    let status=loop {
+        while let Ok(event)=rx.try_recv() {handle(event);}
+        if let Some(status)=child.try_wait().map_err(|e|e.to_string())? { break status; }
+        if stop.load(Ordering::Relaxed) {
+            if stopping_since.is_none() {
+                let _=writeln!(input,"stop").and_then(|_|input.flush());
+                stopping_since=Some(Instant::now());
+            }
+            if stopping_since.is_some_and(|t|t.elapsed()>Duration::from_secs(3)) {
+                let _=child.kill();break child.wait().map_err(|e|e.to_string())?;
+            }
+        } else if force.swap(false,Ordering::Relaxed) {
+            let _=writeln!(input,"force").and_then(|_|input.flush());
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    };
+    drop(input);
+    let _=reader.join();
+    let _=err_reader.join();
+    while let Ok(event)=rx.try_recv() {handle(event);}
+    drop(handle);
+    if !stop.load(Ordering::Relaxed) && (!status.success() || !finished_message) {
+        let code=status.code().map(|n|format!("0x{:08X}",n as u32)).unwrap_or_else(||"неизвестен".into());
+        let error=format!("Не удалось выполнить голосовую команду: голосовой процесс завершился ({code}). Этап: {stage}. Приложение продолжает работать.");
+        let dir=std::env::var_os("APPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("STALZONE Companion");
+        let _=std::fs::create_dir_all(&dir);
+        let _=std::fs::write(dir.join("voice-error.log"),&error);
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub fn launch(settings: VoiceSettings, hands_free: bool, tx: Sender<VoiceEvent>, repaint: eframe::egui::Context) -> Session {
+    let stop=Arc::new(AtomicBool::new(false));
+    let force=Arc::new(AtomicBool::new(false));
+    let (worker_stop,worker_force)=(stop.clone(),force.clone());
+    std::thread::spawn(move||{
+        let send=|event|{let _=tx.send(event);repaint.request_repaint();};
+        let run=|| -> Result<(),String> {
+            #[cfg(windows)]
+            { run_isolated(WorkerConfig{settings,hands_free},worker_stop,worker_force,&send) }
+            #[cfg(not(windows))]
+            { run_session(settings,hands_free,&worker_stop,&worker_force,&send) }
+        };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+            Ok(Ok(()))=>{}
+            Ok(Err(e))=>send(VoiceEvent::Error(e)),
+            Err(_)=>send(VoiceEvent::Error("Не удалось запустить голосовой модуль: внутренняя ошибка.".into())),
+        }
         send(VoiceEvent::Stopped);
     });
-    Session { stop, force }
+    Session{stop,force}
 }
 /// Normalize ordinary Russian spelling while preserving decimals in numeric tokens.
 fn tokens(text: &str) -> Vec<String> {
@@ -368,6 +506,12 @@ pub fn split_evenly(total: u64, players: u64) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn isolated_voice_protocol_roundtrip() {
+        let event=VoiceEvent::Reply(VoiceIntent::SplitLoot{amount:2_500_000,players:3},"Каждому по 833333".into());
+        let raw=serde_json::to_string(&event).unwrap();
+        let parsed:VoiceEvent=serde_json::from_str(&raw).unwrap();
+        match parsed { VoiceEvent::Reply(VoiceIntent::SplitLoot{amount:2_500_000,players:3},_)=>{},_=>panic!("protocol mismatch") }
+    }
     #[test] fn parses_split_two() {
         assert_eq!(parse_intent("СТАЛ раздели 800000 на двоих"), VoiceIntent::SplitLoot { amount: 800000, players: 2 });
     }

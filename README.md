@@ -1,11 +1,11 @@
-# STALZONE Companion — 0.2.1 development build
+# STALZONE Companion — 0.2.2 development build
 
 Native Rust application for Windows x64, with a Russian interface. The offline voice resources are packaged by the Windows build workflow, not downloaded after installation.
 
 ## What's in this development build
 
-- Original colored, rounded navigation with hover animations, fixed Settings entry at bottom.
-- Local wallpaper: PNG, JPEG or GIF; a built-in animated color field; option to disable animation. Custom wallpapers copied to AppData. Wallpaper textures are released when the UI is hidden or minimized.
+- Modern dark visual theme without gray button outlines; full-card navigation, clear typography, fixed Settings entry. The default background is static and contains no animated circles. Custom PNG/JPEG/GIF backgrounds still work.
+- Local wallpaper: PNG, JPEG or GIF; GIF animation can be disabled. Custom wallpapers copied to AppData. Wallpaper textures are released when the UI is hidden or minimized.
 - A configurable Russian assistant name, male/female voice selection, sound volume and microphone sensitivity. Press the command button / global hotkey or explicitly start name listening.
 - Offline Whisper recognition and bundled Piper speech output. The assistant understands spoken Russian loot-split amounts, including millions and thousands, and counts from 1 to 20. No network calls are made for speech.
 - Tray menu opens the app, toggles microphone listening, or exits. Default global shortcut Alt+V can be changed in Settings. Microphone starts disabled; name listening is opt-in. Settings persist locally.
@@ -16,6 +16,12 @@ Native Rust application for Windows x64, with a Russian interface. The offline v
 ## Windows installer
 
 Open Actions → Windows build → latest successful run → Artifacts → STALZONE-Companion-Setup. The downloaded artifact contains STALZONE-Companion-Setup.exe. It installs the app, both voice models, speech engine, base recognition model and offline RU item catalogue. No separate program installation is required. The installer is an unsigned development build; verify it is from your repository.
+
+## Lightweight updates
+
+Already installed version 0.2.0 or 0.2.1? Download STALZONE-Companion-Update and run its EXE. It updates the same installation, including the offline data catalogue, without downloading or replacing the existing Whisper/Piper resources. Existing AppData settings, wallpaper and markers are not removed. Close the app in the system tray before updating.
+
+The native Whisper/CPAL worker runs in a separate process; on native abort the GUI reports the exit code instead of closing. A conservative x64 CPU build avoids runner-specific AVX instructions. This can be slower than CPU-specific builds. Crash details are saved to %APPDATA%/STALZONE Companion/voice-error.log; no recorded words or audio are logged.
 
 ## Limitations / testing
 

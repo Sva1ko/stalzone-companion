@@ -1,7 +1,7 @@
 [Setup]
 AppId={{5FBA392E-FF20-44DA-88F4-C9B5FC235404}
 AppName=STALZONE Companion
-AppVersion=0.2.1
+AppVersion=0.2.2
 DefaultDirName={localappdata}\Programs\STALZONE Companion
 DefaultGroupName=STALZONE Companion
 OutputDir=output

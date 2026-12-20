@@ -20,8 +20,15 @@ jobs:
         uses: actions/checkout@v4
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
+      - name: Set portable Whisper CPU configuration
+        shell: pwsh
+        run: |
+          $cmake = (Resolve-Path "cmake/portable-whisper.cmake").Path.Replace('\','/')
+          "CMAKE_PROJECT_INCLUDE=$cmake" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          key: portable-whisper-baseline-v1
       - name: Fetch official RU item snapshot
         uses: actions/checkout@v4
         with:
@@ -45,6 +52,17 @@ jobs:
         run: cargo test --all-targets
       - name: Build release
         run: cargo build --release
+      - name: Verify portable native configuration
+        shell: pwsh
+        run: |
+          $caches = @(Get-ChildItem target/release -Filter CMakeCache.txt -Recurse | Where-Object { (Get-Content $_.FullName -Raw) -match 'GGML_NATIVE:BOOL=' })
+          if ($caches.Count -eq 0) { throw "Whisper CMake cache not found" }
+          foreach ($cache in $caches) {
+            $config = Get-Content $cache.FullName -Raw
+            foreach ($flag in @("GGML_NATIVE","GGML_AVX","GGML_AVX2","GGML_AVX512")) {
+              if ($config -notmatch "(?m)^${flag}:BOOL=OFF\r?$") { throw "Unsafe CPU build setting: $flag" }
+            }
+          }
       - name: Assemble offline application
         shell: pwsh
         run: |
@@ -107,6 +125,11 @@ jobs:
               }
             }
           }
+      - name: Verify actual Whisper initialization and recognition
+        shell: pwsh
+        run: |
+          $smoke = Start-Process -FilePath (Resolve-Path "dist/stalzone-companion.exe") -ArgumentList "--voice-smoke" -Wait -PassThru
+          if ($smoke.ExitCode -ne 0) { throw "Whisper native smoke test failed: $($smoke.ExitCode)" }
       - name: Verify bundled speech synthesis
         shell: pwsh
         run: |
@@ -119,6 +142,38 @@ jobs:
             Remove-Item smoke.wav
           }
           Pop-Location
+      - name: Build lightweight Windows update
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) "Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { choco install innosetup -y --no-progress; if ($LASTEXITCODE -ne 0) { throw "Inno Setup install failed" } }
+          & $iscc update.iss
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path output/STALZONE-Companion-Update.exe)) { throw "Update build failed" }
+      - name: Test update preserves existing speech resources
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $testDir = Join-Path $env:RUNNER_TEMP "stalzone-update-test"
+          New-Item -ItemType Directory -Force -Path $testDir | Out-Null
+          Copy-Item "dist/stalzone-companion.exe" $testDir
+          Copy-Item "dist/models" $testDir -Recurse
+          Copy-Item "dist/tts" $testDir -Recurse
+          $files = @("models/ggml-base.bin","tts/piper.exe","tts/male.onnx","tts/female.onnx")
+          $hashes = @{}
+          foreach ($file in $files) { $hashes[$file] = (Get-FileHash (Join-Path $testDir $file) -Algorithm SHA256).Hash }
+          Set-Content (Join-Path $testDir "keep-test.txt") "preserve"
+          $installer = Start-Process -FilePath (Resolve-Path "output/STALZONE-Companion-Update.exe") -ArgumentList @("/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=""$testDir""") -Wait -PassThru
+          if ($installer.ExitCode -ne 0) { throw "Update install test failed: $($installer.ExitCode)" }
+          foreach ($file in $files) {
+            if ((Get-FileHash (Join-Path $testDir $file) -Algorithm SHA256).Hash -ne $hashes[$file]) { throw "Update modified retained file: $file" }
+          }
+          if (!(Test-Path (Join-Path $testDir "data/items/armor/clothes/3g6p5.json")) -or !(Test-Path (Join-Path $testDir "keep-test.txt"))) { throw "Update did not preserve/assemble files" }
+      - name: Upload lightweight update
+        uses: actions/upload-artifact@v4
+        with:
+          name: STALZONE-Companion-Update
+          path: output/STALZONE-Companion-Update.exe
+          if-no-files-found: error
       - name: Build Windows installer
         shell: pwsh
         run: |

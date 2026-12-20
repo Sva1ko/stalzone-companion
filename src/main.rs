@@ -9,6 +9,7 @@ mod catalog;
 mod wallpaper;
 mod desktop;
 mod maps;
+mod theme;
 
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Page { Home, Assistant, Calculator, Auction, Maps, Guide, Settings }
@@ -121,7 +122,7 @@ impl App{
         ui.label("Сочетание работает и при свёрнутом приложении. Примеры: Ctrl+Q, Alt+V, F8.");
         ui.add(egui::TextEdit::singleline(&mut self.draft.hotkey).desired_width(220.));
         ui.separator();ui.heading("Фон приложения");
-        ui.checkbox(&mut self.draft.animation,"Анимировать фон");
+        ui.checkbox(&mut self.draft.animation,"Анимировать пользовательский GIF");
         ui.label("PNG / JPG / GIF до 32 МБ. Для GIF используется максимум 60 кадров. При сворачивании фон выгружается.");
         ui.horizontal(|ui|{
             if ui.button("Выбрать свой фон").clicked(){
@@ -153,7 +154,7 @@ impl App{
         ui.heading(format!("{} — голосовой помощник",self.config.name));
         ui.label("Работает локально. Голосовые записи не отправляются через интернет.");
         ui.add_space(16.);
-        egui::Frame::none().fill(Color32::from_rgba_unmultiplied(25,65,68,230)).rounding(Rounding::same(18.)).inner_margin(18.).show(ui,|ui|{
+        egui::Frame::none().fill(Color32::from_rgba_unmultiplied(17,35,40,245)).rounding(Rounding::same(18.)).inner_margin(18.).show(ui,|ui|{
             ui.heading(egui::RichText::new(&self.status).color(Page::Assistant.color()));
             ui.horizontal_wrapped(|ui|{
                 if ui.button("Сказать команду").clicked(){self.start(ui.ctx(),false);}
@@ -177,7 +178,7 @@ impl App{
     }
     fn calculator(&mut self,ui:&mut egui::Ui){
         ui.heading("Делёж выручки");
-        egui::Frame::none().fill(Color32::from_rgba_unmultiplied(40,54,70,230)).rounding(18.).inner_margin(22.).show(ui,|ui|{
+        egui::Frame::none().fill(theme::SURFACE).rounding(18.).inner_margin(22.).show(ui,|ui|{
             ui.label("Общая сумма продажи");
             ui.add(egui::TextEdit::singleline(&mut self.amount).desired_width(260.));
             ui.label("Количество игроков (1–20)");
@@ -195,18 +196,23 @@ impl App{
         });
     }
     fn home(&mut self,ui:&mut egui::Ui){
-        ui.heading(egui::RichText::new("Твой напарник в Зоне").size(33.).strong());
-        ui.label("STALZONE Companion · RU");
-        ui.add_space(20.);
+        ui.heading(egui::RichText::new("Инструменты Зоны").size(30.).strong());
+        ui.label(egui::RichText::new("Всё необходимое для игры — в одном месте").color(theme::MUTED));
+        ui.add_space(16.);
+        let sections=[
+            (Page::Assistant,"Голос и быстрые команды"),
+            (Page::Calculator,"Делёж денег в отряде"),
+            (Page::Guide,"Предметы и характеристики"),
+            (Page::Auction,"Поиск и мониторинг цен"),
+            (Page::Maps,"Карты и личные метки"),
+            (Page::Settings,"Внешний вид и управление"),
+        ];
         ui.columns(2,|cols|{
-            for(i,(page,desc))in[(Page::Assistant,"Голосовые и текстовые команды"),(Page::Calculator,"Быстрый делёж выручки"),(Page::Auction,"Поиск предметов и мониторинг"),(Page::Guide,"Официальные характеристики")].iter().enumerate(){
-                let ui=&mut cols[i%2];
-                egui::Frame::none().fill(Color32::from_rgba_unmultiplied(27,48,64,230)).rounding(18.).inner_margin(16.).show(ui,|ui|{
-                    ui.horizontal(|ui|{let (r,_)=ui.allocate_exact_size(Vec2::splat(44.),egui::Sense::hover());icon(ui.painter(),*page,r,1.);ui.heading(egui::RichText::new(page.title()).color(page.color()));});
-                    ui.label(*desc);
-                    if ui.button("Открыть").clicked(){self.page=*page;}
-                });
-                ui.add_space(12.);
+            for (row,pair) in sections.chunks(2).enumerate(){
+                for (col,(page,desc)) in pair.iter().enumerate(){
+                    if row>0 {cols[col].add_space(12.);}
+                    if overview_card(&mut cols[col],*page,desc) {self.page=*page;}
+                }
             }
         });
     }
@@ -219,24 +225,24 @@ impl eframe::App for App{
             ctx.request_repaint_after(std::time::Duration::from_millis(300));
             return;
         }
-        egui::SidePanel::left("nav").exact_width(212.).frame(egui::Frame::none().fill(Color32::from_rgb(15,35,49)).inner_margin(12.)).show(ctx,|ui|{
-            ui.heading(egui::RichText::new("STALZONE").color(Color32::from_rgb(109,230,191)).strong());
-            ui.label(egui::RichText::new("COMPANION").size(12.).color(Color32::from_rgb(148,185,201)));
-            ui.add_space((ui.available_height()-395.).max(0.)/2.);
+        egui::SidePanel::left("nav").exact_width(224.).frame(egui::Frame::none().fill(theme::SIDEBAR).inner_margin(18.)).show(ctx,|ui|{
+            ui.heading(egui::RichText::new("STALZONE").size(24.).color(theme::ACCENT).strong());
+            ui.label(egui::RichText::new("Companion").size(13.).color(theme::MUTED));
+            ui.add_space(34.);
             for page in [Page::Home,Page::Assistant,Page::Calculator,Page::Auction,Page::Maps,Page::Guide]{
                 if nav(ui,page,self.page==page){self.page=page;}
             }
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min),|ui|{
                 if nav(ui,Page::Settings,self.page==Page::Settings){self.page=Page::Settings;}
-                ui.label(egui::RichText::new("v0.2.1  •  RU").small().color(Color32::GRAY));
+                ui.add_space(8.);ui.label(egui::RichText::new("v0.2.2 · RU").small().color(theme::MUTED));
             });
         });
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(Color32::from_rgb(16,28,43)).inner_margin(24.)).show(ctx,|ui|{
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::BACKGROUND).inner_margin(24.)).show(ctx,|ui|{
             self.wallpaper.paint(ui,&self.config.wallpaper,self.config.animation);
             ui.horizontal(|ui|{
                 ui.heading(egui::RichText::new(self.page.title()).size(20.).color(self.page.color()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                    if ui.button("Свернуть в трей").clicked(){self.hide(ctx);}
+                    if ui.add(egui::Button::new("Свернуть в трей").frame(false)).clicked(){self.hide(ctx);}
                     ui.label(egui::RichText::new(if self.session.is_some(){"● Микрофон включён"}else{"○ Микрофон выключен"}).small().color(if self.session.is_some(){Page::Assistant.color()}else{Color32::LIGHT_GRAY}));
                 });
             });
@@ -254,21 +260,42 @@ impl eframe::App for App{
         });
     }
 }
-fn nav(ui:&mut egui::Ui,page:Page,selected:bool)->bool{
-    let(rect,response)=ui.allocate_exact_size(Vec2::new(ui.available_width(),49.),egui::Sense::click());
-    let hover=ui.ctx().animate_bool(response.id,response.hovered()||selected);
+fn overview_card(ui:&mut egui::Ui,page:Page,desc:&str)->bool{
+    let (rect,response)=ui.allocate_exact_size(Vec2::new(ui.available_width(),136.),egui::Sense::click());
+    let hover=ui.ctx().animate_bool(response.id,response.hovered()||response.has_focus());
     let p=ui.painter();
-    p.rect_filled(rect,Rounding::same(13.),Color32::from_rgba_unmultiplied(70,150,185,(12.+hover*65.) as u8));
-    if selected{p.rect_filled(Rect::from_min_size(rect.min+Vec2::new(0.,8.),Vec2::new(4.,33.)),Rounding::same(2.),page.color());}
-    let r=Rect::from_center_size(Pos2::new(rect.left()+27.,rect.center().y),Vec2::splat(36.+hover*5.));
+    let fill=theme::blend(theme::SURFACE,theme::SURFACE_HOVER,hover);
+    p.rect_filled(rect,Rounding::same(16.),fill);
+    let r=Rect::from_min_size(rect.min+Vec2::new(17.,15.),Vec2::splat(35.));
     icon(p,page,r,hover);
-    p.text(Pos2::new(rect.left()+57.,rect.center().y),Align2::LEFT_CENTER,page.title(),FontId::proportional(14.),if selected||response.hovered(){Color32::WHITE}else{Color32::from_rgb(182,204,218)});
+    p.text(rect.min+Vec2::new(18.,65.),Align2::LEFT_CENTER,page.title(),FontId::proportional(21.),theme::TEXT);
+    p.text(rect.min+Vec2::new(18.,100.),Align2::LEFT_CENTER,desc,FontId::proportional(13.),theme::MUTED);
+    let x=rect.right()-24.;let y=rect.top()+27.;
+    let arrow=Stroke::new(1.7,if response.hovered(){page.color()}else{theme::MUTED});
+    p.line_segment([Pos2::new(x-8.,y),Pos2::new(x+6.,y)],arrow);
+    p.line_segment([Pos2::new(x+1.,y-5.),Pos2::new(x+6.,y)],arrow);
+    p.line_segment([Pos2::new(x+1.,y+5.),Pos2::new(x+6.,y)],arrow);
+    if response.hovered(){ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);}
+    response.clicked()
+}
+fn nav(ui:&mut egui::Ui,page:Page,selected:bool)->bool{
+    let (rect,response)=ui.allocate_exact_size(Vec2::new(ui.available_width(),47.),egui::Sense::click());
+    let hover=ui.ctx().animate_bool(response.id,response.hovered()||selected||response.has_focus());
+    let p=ui.painter();
+    let bg=if selected{Color32::from_rgb(25,58,57)}else{theme::blend(theme::SIDEBAR,theme::SURFACE_HOVER,hover)};
+    p.rect_filled(rect,Rounding::same(11.),bg);
+    if selected{
+        p.rect_filled(Rect::from_min_size(rect.min+Vec2::new(0.,11.),Vec2::new(3.,25.)),Rounding::same(2.),theme::ACCENT);
+    }
+    let r=Rect::from_center_size(Pos2::new(rect.left()+22.,rect.center().y),Vec2::splat(31.));
+    icon(p,page,r,hover);
+    p.text(Pos2::new(rect.left()+47.,rect.center().y),Align2::LEFT_CENTER,page.title(),FontId::proportional(14.),if selected||response.hovered(){theme::TEXT}else{theme::MUTED});
     if response.hovered(){ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);}
     response.clicked()
 }
 fn icon(p:&egui::Painter,page:Page,r:Rect,hover:f32){
     let c=page.color();let center=r.center();let s=r.width()/40.;
-    p.rect_filled(r,Rounding::same(11.),Color32::from_rgba_unmultiplied(c.r(),c.g(),c.b(),(35.+hover*25.) as u8));
+    p.rect_filled(r,Rounding::same(9.),Color32::from_rgba_unmultiplied(c.r(),c.g(),c.b(),(18.+hover*18.) as u8));
     let point=|x:f32,y:f32|center+Vec2::new(x*s,y*s);
     let stroke=Stroke::new(2.*s,c);
     let line=|a:(f32,f32),b:(f32,f32)|{p.line_segment([point(a.0,a.1),point(b.0,b.1)],stroke);};
@@ -284,6 +311,10 @@ fn icon(p:&egui::Painter,page:Page,r:Rect,hover:f32){
     }
 }
 fn main()->eframe::Result<()>{
+    if std::env::args().nth(1).as_deref()==Some("--voice-worker") { std::process::exit(voice::worker_entry()); }
+    if std::env::args().nth(1).as_deref()==Some("--voice-smoke") {
+        std::process::exit(if voice::smoke_test().is_ok(){0}else{2});
+    }
     let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_title("STALZONE Companion").with_inner_size([1180.,760.]).with_min_inner_size([930.,650.]),..Default::default()};
-    eframe::run_native("STALZONE Companion",options,Box::new(|cc|{cc.egui_ctx.set_visuals(egui::Visuals::dark());Ok(Box::new(App::new(&cc.egui_ctx)))}))
+    eframe::run_native("STALZONE Companion",options,Box::new(|cc|{theme::apply(&cc.egui_ctx);Ok(Box::new(App::new(&cc.egui_ctx)))}))
 }

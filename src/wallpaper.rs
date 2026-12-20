@@ -54,20 +54,8 @@ impl Wallpaper{
             p.image(texture.id(),rect,egui::Rect::from_min_max(egui::pos2(0.,0.),egui::pos2(1.,1.)),egui::Color32::WHITE);
             p.rect_filled(rect,egui::Rounding::ZERO,egui::Color32::from_black_alpha(170));
         }else{
-            p.rect_filled(rect,egui::Rounding::ZERO,egui::Color32::from_rgb(15,27,42));
-            let t=if animate{ui.input(|i|i.time) as f32}else{0.};
-            for i in 0..12{
-                let x=rect.left()+rect.width()*(0.5+0.5*(i as f32*1.71+t*0.08).sin());
-                let y=rect.top()+rect.height()*(0.5+0.5*(i as f32*2.39+t*0.05).cos());
-                let c=if i%3==0{egui::Color32::from_rgba_unmultiplied(25,160,230,12)}else if i%3==1{egui::Color32::from_rgba_unmultiplied(252,140,56,9)}else{egui::Color32::from_rgba_unmultiplied(80,210,155,10)};
-                p.circle_filled(egui::pos2(x,y),75.+i as f32*8.,c);
-            }
-            for i in 0..32{
-                let f=(i as f32*0.618+t*0.008).fract();
-                let g=(i as f32*0.381+0.2+t*0.003).fract();
-                p.circle_filled(egui::pos2(rect.left()+rect.width()*f,rect.top()+rect.height()*g),1.2,egui::Color32::from_rgba_unmultiplied(137,219,249,85));
-            }
-            if animate{ui.ctx().request_repaint_after(Duration::from_millis(67));}
+            // The default background is deliberately static and clean. Only imported GIFs animate.
+            p.rect_filled(rect,egui::Rounding::ZERO,crate::theme::BACKGROUND);
         }
     }
 }

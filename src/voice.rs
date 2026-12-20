@@ -31,7 +31,7 @@ pub fn record_and_transcribe(model_path: &Path, seconds: u64) -> Result<String, 
         cpal::SampleFormat::U16 => device.build_input_stream(&config, move |data: &[u16], _| {
             if let Ok(mut out) = buffer.lock() { out.extend(data.iter().map(|v| (*v as f32 / u16::MAX as f32) * 2.0 - 1.0)); }
         }, err_fn, None),
-        format => return Err(format!("Формат микрофона {format:?} пока не поддерживается."),
+        format => return Err(format!("Формат микрофона {format:?} пока не поддерживается.")),
     }.map_err(|e| format!("Не удалось запустить микрофон: {e}"))?;
     stream.play().map_err(|e| format!("Windows не разрешила доступ к микрофону: {e}"))?;
     std::thread::sleep(Duration::from_secs(seconds.clamp(2, 10)));

@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: windows-latest
@@ -24,6 +28,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path models | Out-Null
           Invoke-WebRequest -Uri "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin" -OutFile "models/ggml-tiny.bin"
           if ((Get-Item "models/ggml-tiny.bin").Length -lt 50000000) { throw "Whisper model download is incomplete" }
+      - name: Run Rust tests
+        run: cargo test --all-targets
       - name: Build release
         run: cargo build --release
       - name: Assemble portable application

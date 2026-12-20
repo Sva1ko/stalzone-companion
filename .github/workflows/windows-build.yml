@@ -18,11 +18,19 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+      - name: Download bundled Russian speech model
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path models | Out-Null
+          Invoke-WebRequest -Uri "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin" -OutFile "models/ggml-tiny.bin"
+          if ((Get-Item "models/ggml-tiny.bin").Length -lt 50000000) { throw "Whisper model download is incomplete" }
       - name: Build release
         run: cargo build --release
       - name: Upload executable
         uses: actions/upload-artifact@v4
         with:
           name: stalzone-companion-windows
-          path: target/release/stalzone-companion.exe
+          path: |
+            target/release/stalzone-companion.exe
+            models/ggml-tiny.bin
           if-no-files-found: error

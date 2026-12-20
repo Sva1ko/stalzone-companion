@@ -83,29 +83,124 @@ pub fn transcribe_russian(samples: &[f32], model_path: &Path) -> Result<String, 
     if transcript.is_empty() { Err("Речь не распознана. Попробуй ещё раз.".into()) } else { Ok(transcript) }
 }
 
-/// Parses recognized Russian text into safe, deterministic local actions.
-pub fn parse_intent(text: &str) -> VoiceIntent {
-    let normalized = text.to_lowercase().replace('ё', "е");
-    if normalized.contains("помощь") || normalized.contains("что ты умеешь") {
-        return VoiceIntent::Help;
+/// Normalize ordinary Russian spelling while preserving decimals in numeric tokens.
+fn tokens(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.to_lowercase().replace('ё', "е").chars().collect();
+    let mut cleaned = String::new();
+    for (i, &ch) in chars.iter().enumerate() {
+        let decimal = (ch == ',' || ch == '.') && i > 0 && i + 1 < chars.len()
+            && chars[i - 1].is_ascii_digit() && chars[i + 1].is_ascii_digit();
+        cleaned.push(if ch.is_alphanumeric() || decimal { ch } else { ' ' });
     }
-    let players = if normalized.contains("на двоих") || normalized.contains("на двух")
-        || normalized.contains("на 2") || normalized.contains("пополам") { Some(2) }
-    else if normalized.contains("на троих") || normalized.contains("на трех") || normalized.contains("на 3") { Some(3) }
-    else if normalized.contains("на четверых") || normalized.contains("на 4") { Some(4) }
-    else { None };
-    let Some(players) = players else { return VoiceIntent::Unknown; };
-    for token in normalized.split_whitespace() {
-        let digits: String = token.chars().filter(|c| c.is_ascii_digit()).collect();
-        if !digits.is_empty() {
-            if let Ok(amount) = digits.parse::<u64>() {
-                return VoiceIntent::SplitLoot { amount, players };
-            }
+    cleaned.split_whitespace().map(str::to_owned).collect()
+}
+fn word_number(w: &str) -> Option<u64> {
+    Some(match w {
+        "ноль" => 0, "один"|"одна"|"одно"|"одного"|"одному" => 1,
+        "два"|"две"|"двое"|"двоих"|"двух"|"двоим" => 2,
+        "три"|"трое"|"троих"|"трех"|"трем" => 3,
+        "четыре"|"четверо"|"четверых"|"четырех" => 4,
+        "пять"|"пятеро"|"пятерых"|"пяти" => 5,
+        "шесть"|"шестеро"|"шестерых"|"шести" => 6,
+        "семь"|"семеро"|"семерых"|"семи" => 7,
+        "восемь"|"восьмеро"|"восьмерых"|"восьми" => 8,
+        "девять"|"девятеро"|"девятерых"|"девяти" => 9,
+        "десять"|"десятерых"|"десяти" => 10,
+        "одиннадцать" => 11, "двенадцать" => 12, "тринадцать" => 13,
+        "четырнадцать" => 14, "пятнадцать" => 15, "шестнадцать" => 16,
+        "семнадцать" => 17, "восемнадцать" => 18, "девятнадцать" => 19,
+        "двадцать" => 20, "тридцать" => 30, "сорок" => 40, "пятьдесят" => 50,
+        "шестьдесят" => 60, "семьдесят" => 70, "восемьдесят" => 80,
+        "девяносто" => 90, "сто" => 100, "двести" => 200, "триста" => 300,
+        "четыреста" => 400, "пятьсот" => 500, "шестьсот" => 600,
+        "семьсот" => 700, "восемьсот" => 800, "девятьсот" => 900,
+        _ => return None,
+    })
+}
+fn scale(w: &str) -> Option<u64> {
+    match w {
+        "тысяча"|"тысячи"|"тысяч"|"тысячу"|"тыс"|"к" => Some(1_000),
+        "миллион"|"миллиона"|"миллионов"|"млн" => Some(1_000_000),
+        "миллиард"|"миллиарда"|"миллиардов"|"млрд" => Some(1_000_000_000),
+        _ => None,
+    }
+}
+fn number_group(group: &[String], multiplier: u64) -> Option<u64> {
+    if group.is_empty() { return if multiplier > 1 { Some(multiplier) } else { None }; }
+    if group.len() == 1 {
+        let token = &group[0];
+        if let Ok(n) = token.parse::<u64>() { return n.checked_mul(multiplier); }
+        if let Some((a,b)) = token.split_once([',', '.']) {
+            let den = 10u64.checked_pow(b.len().try_into().ok()?)?;
+            let numerator = a.parse::<u64>().ok()?.checked_mul(den)?.checked_add(b.parse::<u64>().ok()?)?;
+            let scaled = numerator.checked_mul(multiplier)?;
+            return if scaled % den == 0 { Some(scaled / den) } else { None };
         }
     }
-    VoiceIntent::Unknown
+    if group.iter().all(|w| w.chars().all(|c| c.is_ascii_digit())) {
+        if group.iter().skip(1).all(|w| w.len() == 3) {
+            return group.concat().parse::<u64>().ok()?.checked_mul(multiplier);
+        }
+        return None;
+    }
+    let mut sum = 0u64;
+    let mut previous = 1000;
+    for w in group {
+        let value = word_number(w)?;
+        let order = if value >= 100 { 100 } else if value >= 20 { 10 } else { 1 };
+        if order >= previous || (previous == 10 && value >= 10) { return None; }
+        previous = order;
+        sum = sum.checked_add(value)?;
+    }
+    sum.checked_mul(multiplier)
+}
+fn parse_amount(words: &[String]) -> Option<u64> {
+    let filtered: Vec<String> = words.iter().filter(|w| !matches!(w.as_str(), "рублей"|"рубля"|"рубль"|"руб"|"денег"|"пожалуйста"|"лут"|"добычу"|"выручку")).cloned().collect();
+    let mut start = 0;
+    let mut total = 0u64;
+    let mut last_scale = u64::MAX;
+    for (i, w) in filtered.iter().enumerate() {
+        if let Some(multiplier) = scale(w) {
+            if multiplier >= last_scale { return None; }
+            total = total.checked_add(number_group(&filtered[start..i], multiplier)?)?;
+            last_scale = multiplier;
+            start = i + 1;
+        }
+    }
+    if start < filtered.len() {
+        total = total.checked_add(number_group(&filtered[start..], 1)?)?;
+    } else if start == 0 { return None; }
+    Some(total)
+}
+pub fn parse_intent(text: &str) -> VoiceIntent {
+    let words = tokens(text);
+    if words.iter().any(|w| w == "помощь") || words.windows(3).any(|w| w[0] == "что" && w[1] == "ты" && w[2] == "умеешь") {
+        return VoiceIntent::Help;
+    }
+    let Some(action) = words.iter().position(|w| matches!(w.as_str(), "раздели"|"подели"|"разделить"|"поделить"|"распредели"|"разбей")) else { return VoiceIntent::Unknown; };
+    let tail = &words[action+1..];
+    let (amount, players) = if let Some(i) = tail.iter().rposition(|w| matches!(w.as_str(), "на"|"между")) {
+        let count = tail[i+1..].iter().filter(|w| !matches!(w.as_str(), "человек"|"человека"|"игроков"|"игрока"|"игроками"|"людей"|"пожалуйста")).cloned().collect::<Vec<_>>();
+        (parse_amount(&tail[..i]), number_group(&count, 1))
+    } else if let Some(i) = tail.iter().position(|w| w == "пополам") {
+        (parse_amount(&tail[..i]), Some(2))
+    } else { return VoiceIntent::Unknown; };
+    match (amount,players) {
+        (Some(amount),Some(players)) if (1..=20).contains(&players) => VoiceIntent::SplitLoot { amount, players },
+        _ => VoiceIntent::Unknown,
+    }
 }
 
+pub fn spoken_reply(intent: &VoiceIntent) -> String {
+    match intent {
+        VoiceIntent::SplitLoot { amount, players } => {
+            let (each, rest) = split_evenly(*amount,*players).unwrap_or((0,0));
+            if rest == 0 { format!("Каждому по {each} рублей.") } else { format!("Каждому по {each} рублей. Остаток {rest}.") }
+        }
+        VoiceIntent::Help => "Умею делить выручку. Скажи: раздели три миллиона на троих.".into(),
+        VoiceIntent::Unknown => "Не понял команду. Скажи, какую сумму и на сколько игроков разделить.".into(),
+    }
+}
 pub fn split_evenly(total: u64, players: u64) -> Option<(u64, u64)> {
     if players == 0 { None } else { Some((total / players, total % players)) }
 }
@@ -118,6 +213,15 @@ mod tests {
     }
     #[test] fn parses_split_three() {
         assert_eq!(parse_intent("раздели 1500000 на троих"), VoiceIntent::SplitLoot { amount: 1500000, players: 3 });
+    }
+    #[test] fn understands_russian_amounts() {
+        assert_eq!(parse_intent("Василий, подели три миллиона на троих"), VoiceIntent::SplitLoot { amount: 3_000_000, players: 3 });
+        assert_eq!(parse_intent("раздели 3 миллиона на 3"), VoiceIntent::SplitLoot { amount: 3_000_000, players: 3 });
+        assert_eq!(parse_intent("подели 3 000 000 на троих"), VoiceIntent::SplitLoot { amount: 3_000_000, players: 3 });
+        assert_eq!(parse_intent("подели 3,5 миллиона на четверых"), VoiceIntent::SplitLoot { amount: 3_500_000, players: 4 });
+        assert_eq!(parse_intent("раздели два миллиона пятьсот тысяч на десять игроков"), VoiceIntent::SplitLoot { amount: 2_500_000, players: 10 });
+        assert_eq!(parse_intent("подели три миллиона на ноль"), VoiceIntent::Unknown);
+        assert_eq!(parse_intent("на 3"), VoiceIntent::Unknown);
     }
     #[test] fn does_not_guess_ambiguous_request() {
         assert_eq!(parse_intent("раздели добычу"), VoiceIntent::Unknown);

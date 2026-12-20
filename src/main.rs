@@ -25,8 +25,8 @@ impl Default for StalzoneApp {
 
 impl eframe::App for StalzoneApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if let Some(rx) = &self.voice_rx {
-            if let Ok(result) = rx.try_recv() {
+        let voice_result = self.voice_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(result) = voice_result {
                 self.voice_busy = false;
                 self.voice_rx = None;
                 match result {
@@ -51,7 +51,6 @@ impl eframe::App for StalzoneApp {
                     }
                     Err(error) => self.voice_status = error,
                 }
-            }
         }
         let dark = egui::Color32::from_rgb(13, 16, 20);
         let panel = egui::Color32::from_rgb(22, 27, 33);
@@ -156,7 +155,7 @@ impl StalzoneApp {
     }
 
     fn assistant(&mut self, ui: &mut egui::Ui, panel: egui::Color32, muted: egui::Color32) {
-        Self::card(ui, panel, "STAL — напарник отряда", "Русское распознавание Whisper работает локально. Модель будет поставляться вместе с приложением — отдельные языковые пакеты Windows не нужны.");
+        Self::card(ui, panel, "STAL — напарник отряда", "Нажми кнопку записи, произнеси команду, и встроенная модель Whisper распознает русскую речь локально. Интернет и языковые пакеты Windows не нужны.");
         ui.add_space(12.0);
         let button_text = if self.voice_busy { "●  СЛУШАЮ  ·  ДО 5 СЕКУНД" } else { "🎙  НАЖМИ И СКАЖИ КОМАНДУ" };
         if ui.add_enabled(!self.voice_busy, egui::Button::new(button_text).min_size(egui::vec2(280.0, 48.0))).clicked() {
@@ -197,7 +196,7 @@ impl StalzoneApp {
         }
         ui.add_space(12.0);
         ui.label(egui::RichText::new("МИКРОФОН И РЕЧЬ").color(muted).size(11.0).strong());
-        ui.label("Модуль распознавания речи и озвучивания ещё подключается. Сейчас готов локальный обработчик русских команд; микрофон не имитируется и не показывает ложный статус.");
+        ui.label("Голосовой ввод уже подключён. Голосовой ответ и активация по имени STAL — следующие этапы разработки.");
         ui.add_space(8.0);
         ui.label(egui::RichText::new("План: встроенная русская модель распознавания + системный аудиовывод. Все ресурсы будут упакованы в установщик приложения.").size(11.0).color(muted));
     }

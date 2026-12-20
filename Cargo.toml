@@ -1,0 +1,9 @@
+[package]
+name = "stalzone-companion"
+version = "0.1.0"
+edition = "2021"
+description = "A desktop companion toolkit for STALZONE"
+
+[dependencies]
+eframe = { version = "0.29", default-features = true }
+egui = "0.29"

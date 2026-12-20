@@ -19,7 +19,7 @@ cargo run --release
 
 ## Windows executable
 
-GitHub Actions builds a Windows x64 release executable on pushes to `main`. The workflow uploads it as an artifact named `stalzone-companion-windows`.
+GitHub Actions builds a Windows x64 release executable on pushes to `main`. The workflow bundles the executable and the Russian Whisper model into one portable ZIP artifact named `stalzone-companion-windows`. The user extracts the ZIP and launches the EXE; no separate model or language-pack download is required.
 
 ## Important implementation notes
 

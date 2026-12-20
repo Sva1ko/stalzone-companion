@@ -26,22 +26,79 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path models | Out-Null
-          Invoke-WebRequest -Uri "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin" -OutFile "models/ggml-tiny.bin"
-          if ((Get-Item "models/ggml-tiny.bin").Length -lt 50000000) { throw "Whisper model download is incomplete" }
+          curl.exe -fL --retry 3 "https://huggingface.co/ggerganov/whisper.cpp/resolve/0b364b566045a405be7225ee1e415a073e04da77/ggml-base.bin" -o models/ggml-base.bin
+          if ($LASTEXITCODE -ne 0) { throw "Whisper download failed" }
+          if ((Get-FileHash models/ggml-base.bin -Algorithm SHA256).Hash.ToLower() -ne "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe") { throw "Whisper checksum mismatch" }
       - name: Run Rust tests
         run: cargo test --all-targets
       - name: Build release
         run: cargo build --release
-      - name: Assemble portable application
+      - name: Assemble offline application
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path "dist/models" | Out-Null
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path "dist/models","dist/tts","dist/data","dist/licenses","piper-unpack" | Out-Null
           Copy-Item "target/release/stalzone-companion.exe" "dist/stalzone-companion.exe"
-          Copy-Item "models/ggml-tiny.bin" "dist/models/ggml-tiny.bin"
-          Compress-Archive -Path "dist/*" -DestinationPath "stalzone-companion-windows.zip" -Force
-      - name: Upload portable application
+          Copy-Item "models/ggml-base.bin" "dist/models/ggml-base.bin"
+          curl.exe -fL --retry 3 "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip" -o piper.zip
+          if ($LASTEXITCODE -ne 0) { throw "Piper download failed" }
+          Expand-Archive piper.zip piper-unpack -Force
+          $exe = Get-ChildItem piper-unpack -Recurse -Filter piper.exe | Select-Object -First 1
+          if (!$exe) { throw "Piper executable not found" }
+          Copy-Item "$($exe.Directory.FullName)\*" "dist/tts" -Recurse -Force
+          $voicebase = "https://huggingface.co/rhasspy/piper-voices/resolve/a31bce3ed50c05399b2a830efd1c607df03cf4b5/ru/ru_RU"
+          foreach ($voice in @(@{name="dmitri";dest="male"},@{name="irina";dest="female"})) {
+            $stem = "ru_RU-$($voice.name)-medium"
+            $root = "$voicebase/$($voice.name)/medium"
+            curl.exe -fL --retry 3 "$root/$stem.onnx" -o "dist/tts/$($voice.dest).onnx"
+            if ($LASTEXITCODE -ne 0 -or (Get-Item "dist/tts/$($voice.dest).onnx").Length -lt 50000000) { throw "Voice download failed" }
+            curl.exe -fL --retry 3 "$root/$stem.onnx.json" -o "dist/tts/$($voice.dest).onnx.json"
+            if ($LASTEXITCODE -ne 0) { throw "Voice config download failed" }
+            curl.exe -fL --retry 3 "$root/MODEL_CARD" -o "dist/licenses/$($voice.dest)-MODEL_CARD.txt"
+            if ($LASTEXITCODE -ne 0) { throw "Voice attribution download failed" }
+          }
+          curl.exe -fL --retry 3 "https://raw.githubusercontent.com/EXBO-Studio/stalzone-database/main/ru/listing.json" -o dist/data/listing.json
+          if ($LASTEXITCODE -ne 0 -or (Get-Item dist/data/listing.json).Length -lt 50000) { throw "Official catalogue download failed" }
+          Get-Content dist/data/listing.json -Raw | ConvertFrom-Json | Out-Null
+          curl.exe -fL --retry 3 "https://raw.githubusercontent.com/EXBO-Studio/stalzone-database/main/LICENSE" -o dist/licenses/EXBO-LICENSE.txt
+          if ($LASTEXITCODE -ne 0) { throw "Catalogue license download failed" }
+          curl.exe -fL --retry 3 "https://raw.githubusercontent.com/openai/whisper/main/LICENSE" -o dist/licenses/Whisper-LICENSE.txt
+          if ($LASTEXITCODE -ne 0) { throw "Whisper license download failed" }
+          Copy-Item THIRD_PARTY.md dist/licenses/
+          $vswhere = "$env:ProgramFiles(x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vswhere = Join-Path (Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) "Microsoft Visual Studio\Installer") "vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vs = & $vswhere -latest -products '*' -property installationPath
+            if ($vs) {
+              $crt = Get-ChildItem (Join-Path $vs "VC\Redist\MSVC") -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+              if ($crt) {
+                $dlls = Get-ChildItem "$($crt.FullName)\x64\Microsoft.VC*.CRT\*.dll" -ErrorAction SilentlyContinue
+                $dlls | ForEach-Object { Copy-Item $_.FullName dist/ -Force; Copy-Item $_.FullName dist/tts/ -Force }
+              }
+            }
+          }
+      - name: Verify bundled speech synthesis
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          Push-Location dist/tts
+          foreach ($voice in @("male","female")) {
+            "Проверка голосового помощника." | & .\piper.exe --model "$voice.onnx" --output_file "smoke.wav"
+            if ($LASTEXITCODE -ne 0 -or !(Test-Path smoke.wav) -or (Get-Item smoke.wav).Length -lt 1000) { throw "Speech smoke test failed: $voice" }
+            Remove-Item smoke.wav
+          }
+          Pop-Location
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) "Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { choco install innosetup -y --no-progress; if ($LASTEXITCODE -ne 0) { throw "Inno Setup install failed" } }
+          & $iscc installer.iss
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path output/STALZONE-Companion-Setup.exe)) { throw "Installer build failed" }
+      - name: Upload Windows installer
         uses: actions/upload-artifact@v4
         with:
-          name: stalzone-companion-windows
-          path: stalzone-companion-windows.zip
+          name: STALZONE-Companion-Setup
+          path: output/STALZONE-Companion-Setup.exe
           if-no-files-found: error

@@ -9,18 +9,56 @@ pub enum VoiceIntent {
     Unknown,
 }
 
-/// Records a short push-to-talk sample from the default Windows microphone,
-/// converts it to mono 16 kHz, then transcribes it with the bundled model.
-pub fn record_and_transcribe(model_path: &Path, seconds: u64) -> Result<String, String> {
+use std::sync::{atomic::{AtomicBool, Ordering}, mpsc::Sender};
+use std::time::Instant;
+
+#[derive(Clone, Debug)]
+pub struct VoiceSettings {
+    pub name: String,
+    pub female: bool,
+    pub volume: f32,
+    pub sensitivity: f32,
+}
+impl Default for VoiceSettings {
+    fn default() -> Self {
+        Self { name: "Василий".into(), female: false, volume: 0.8, sensitivity: 0.5 }
+    }
+}
+
+#[derive(Debug)]
+pub enum VoiceEvent {
+    Status(String),
+    Heard(String),
+    Reply(VoiceIntent, String),
+    Error(String),
+    Stopped,
+}
+
+pub struct Session {
+    pub stop: Arc<AtomicBool>,
+    pub force: Arc<AtomicBool>,
+}
+impl Drop for Session {
+    fn drop(&mut self) { self.stop.store(true, Ordering::Relaxed); }
+}
+pub fn resource_root() -> std::path::PathBuf {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+fn record_utterance(stop: &AtomicBool, sensitivity: f32, idle: Duration) -> Result<Option<Vec<f32>>, String> {
     let host = cpal::default_host();
-    let device = host.default_input_device().ok_or("Микрофон не найден. Подключи микрофон и проверь разрешения Windows.")?;
-    let supported = device.default_input_config().map_err(|e| format!("Не удалось открыть настройки микрофона: {e}"))?;
+    let device = host.default_input_device().ok_or("Микрофон не найден. Проверь подключение и разрешения Windows.")?;
+    let supported = device.default_input_config().map_err(|e| format!("Не удалось открыть микрофон: {e}"))?;
     let sample_rate = supported.sample_rate().0 as usize;
     let channels = supported.channels() as usize;
+    if sample_rate == 0 || channels == 0 { return Err("Недопустимый формат записи.".into()); }
     let config: cpal::StreamConfig = supported.clone().into();
     let samples = Arc::new(Mutex::new(Vec::<f32>::new()));
     let buffer = samples.clone();
-    let err_fn = |err| eprintln!("Microphone stream error: {err}");
+    let errors = Arc::new(Mutex::new(None::<String>));
+    let err_copy = errors.clone();
+    let err_fn = move |err| { if let Ok(mut e) = err_copy.lock() { *e = Some(format!("Микрофон: {err}")); } };
     let stream = match supported.sample_format() {
         cpal::SampleFormat::F32 => device.build_input_stream(&config, move |data: &[f32], _| {
             if let Ok(mut out) = buffer.lock() { out.extend_from_slice(data); }
@@ -33,56 +71,178 @@ pub fn record_and_transcribe(model_path: &Path, seconds: u64) -> Result<String, 
         }, err_fn, None),
         format => return Err(format!("Формат микрофона {format:?} пока не поддерживается.")),
     }.map_err(|e| format!("Не удалось запустить микрофон: {e}"))?;
-    stream.play().map_err(|e| format!("Windows не разрешила доступ к микрофону: {e}"))?;
-    std::thread::sleep(Duration::from_secs(seconds.clamp(2, 10)));
+    stream.play().map_err(|e| format!("Нет доступа к микрофону: {e}"))?;
+    let begin = Instant::now();
+    let threshold = 0.035 - sensitivity.clamp(0.0, 1.0) * 0.032;
+    let mut pre_roll = Vec::<f32>::new();
+    let mut captured = Vec::<f32>::new();
+    let mut started = None::<Instant>;
+    let mut last_loud = Instant::now();
+    loop {
+        if stop.load(Ordering::Relaxed) { return Ok(None); }
+        std::thread::sleep(Duration::from_millis(35));
+        if let Some(err) = errors.lock().map_err(|_| "Ошибка микрофона")?.take() { return Err(err); }
+        let raw = std::mem::take(&mut *samples.lock().map_err(|_| "Ошибка буфера микрофона")?);
+        if raw.is_empty() {
+            if begin.elapsed() > idle + Duration::from_secs(8) { return Err("Микрофон не передал данные.".into()); }
+            continue;
+        }
+        let mono: Vec<f32> = raw.chunks(channels).map(|frame| frame.iter().copied().sum::<f32>() / frame.len() as f32).collect();
+        let rms = (mono.iter().map(|x| x*x).sum::<f32>() / mono.len().max(1) as f32).sqrt();
+        let now = Instant::now();
+        if started.is_none() {
+            pre_roll.extend_from_slice(&mono);
+            let max_pre = sample_rate / 3;
+            if pre_roll.len() > max_pre { pre_roll.drain(..pre_roll.len()-max_pre); }
+            if rms > threshold {
+                started = Some(now);
+                last_loud = now;
+                captured = std::mem::take(&mut pre_roll);
+            } else if begin.elapsed() >= idle { return Ok(None); }
+        } else {
+            captured.extend_from_slice(&mono);
+            if rms > threshold { last_loud = now; }
+            if now.duration_since(last_loud) >= Duration::from_millis(800)
+                || now.duration_since(started.unwrap()) >= Duration::from_secs(10) { break; }
+        }
+    }
     drop(stream);
-    let captured = samples.lock().map_err(|_| "Ошибка буфера микрофона")?.clone();
-    if captured.is_empty() { return Err("Микрофон не передал аудиоданные.".into()); }
-
-    let mono: Vec<f32> = captured.chunks(channels).map(|frame| {
-        frame.iter().copied().sum::<f32>() / frame.len().max(1) as f32
-    }).collect();
-    let target_len = mono.len().saturating_mul(16_000) / sample_rate.max(1);
-    let resampled: Vec<f32> = (0..target_len).map(|i| {
+    if captured.len() < sample_rate / 5 { return Ok(None); }
+    let target_len = captured.len().saturating_mul(16_000) / sample_rate;
+    let resampled = (0..target_len).map(|i| {
         let source = i as f32 * sample_rate as f32 / 16_000.0;
-        let left = source.floor() as usize;
-        let right = (left + 1).min(mono.len() - 1);
-        let fraction = source - left as f32;
-        mono[left.min(mono.len()-1)] * (1.0 - fraction) + mono[right] * fraction
+        let l = (source.floor() as usize).min(captured.len()-1);
+        let r = (l+1).min(captured.len()-1);
+        captured[l] * (1.0 - source.fract()) + captured[r] * source.fract()
     }).collect();
-    transcribe_russian(&resampled, model_path)
+    Ok(Some(resampled))
 }
 
-/// Converts captured mono 16 kHz audio samples to Russian text using the
-/// multilingual Whisper model shipped with the application.
-pub fn transcribe_russian(samples: &[f32], model_path: &Path) -> Result<String, String> {
-    if samples.is_empty() {
-        return Err("Не удалось записать звук с микрофона.".into());
-    }
-    let context = WhisperContext::new_with_params(
-        model_path.to_string_lossy().as_ref(),
-        WhisperContextParameters::default(),
-    ).map_err(|e| format!("Не удалось загрузить модель распознавания: {e}"))?;
-    let mut state = context.create_state().map_err(|e| format!("Ошибка запуска распознавания: {e}"))?;
+fn transcribe(context: &WhisperContext, samples: &[f32]) -> Result<String, String> {
+    let mut state = context.create_state().map_err(|e| format!("Ошибка распознавания: {e}"))?;
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     params.set_language(Some("ru"));
-    params.set_n_threads(4);
+    params.set_n_threads(2);
     params.set_print_progress(false);
     params.set_print_realtime(false);
     params.set_print_timestamps(false);
     state.full(params, samples).map_err(|e| format!("Ошибка распознавания речи: {e}"))?;
     let mut transcript = String::new();
-    let segment_count = state.full_n_segments()
-        .map_err(|e| format!("Не удалось получить число сегментов: {e}"))?;
-    for index in 0..segment_count {
-        let text = state.full_get_segment_text(index)
-            .map_err(|e| format!("Не удалось прочитать сегмент речи: {e}"))?;
+    let count = state.full_n_segments().map_err(|e| format!("Ошибка сегментов: {e}"))?;
+    for index in 0..count {
+        let text = state.full_get_segment_text(index).map_err(|e| format!("Ошибка текста: {e}"))?;
         transcript.push_str(&text);
     }
-    let transcript = transcript.trim().to_string();
-    if transcript.is_empty() { Err("Речь не распознана. Попробуй ещё раз.".into()) } else { Ok(transcript) }
+    Ok(transcript.trim().to_owned())
+}
+pub fn has_wake_name(text: &str, name: &str) -> bool {
+    let phrase = tokens(name);
+    let spoken = tokens(text);
+    !phrase.is_empty() && spoken.windows(phrase.len()).any(|part| part == phrase.as_slice())
 }
 
+#[cfg(windows)]
+pub fn speak(text: &str, settings: &VoiceSettings) -> Result<(), String> {
+    use std::{io::Write, os::windows::process::CommandExt, process::{Command, Stdio}};
+    let dir = resource_root().join("tts");
+    let model = if settings.female {"female.onnx"} else {"male.onnx"};
+    if !dir.join("piper.exe").exists() || !dir.join(model).exists() {
+        return Err("В установке отсутствуют файлы голосового ответа.".into());
+    }
+    if settings.volume <= 0.0 { return Ok(()); }
+    let mut child = Command::new(dir.join("piper.exe"))
+        .current_dir(&dir).args(["--model",model,"--output-raw"])
+        .creation_flags(0x08000000).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|e| format!("Не удалось запустить синтез речи: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() { writeln!(stdin,"{text}").map_err(|e| e.to_string())?; }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !out.status.success() || out.stdout.len() < 4 || out.stdout.len() % 2 != 0 {
+        return Err("Модель голоса не смогла озвучить ответ.".into());
+    }
+    let len = out.stdout.len() as u32;
+    let mut wave = Vec::with_capacity(len as usize + 44);
+    wave.extend_from_slice(b"RIFF");
+    wave.extend_from_slice(&(len+36).to_le_bytes());
+    wave.extend_from_slice(b"WAVEfmt ");
+    wave.extend_from_slice(&16u32.to_le_bytes());
+    wave.extend_from_slice(&1u16.to_le_bytes());
+    wave.extend_from_slice(&1u16.to_le_bytes());
+    wave.extend_from_slice(&22050u32.to_le_bytes());
+    wave.extend_from_slice(&44100u32.to_le_bytes());
+    wave.extend_from_slice(&2u16.to_le_bytes());
+    wave.extend_from_slice(&16u16.to_le_bytes());
+    wave.extend_from_slice(b"data");
+    wave.extend_from_slice(&len.to_le_bytes());
+    for pcm in out.stdout.chunks_exact(2) {
+        let value = i16::from_le_bytes([pcm[0],pcm[1]]);
+        let sample = (value as f32 * settings.volume.clamp(0.0,1.0)).round() as i16;
+        wave.extend_from_slice(&sample.to_le_bytes());
+    }
+    #[link(name="winmm")]
+    extern "system" { fn PlaySoundW(sound: *const u16, module: *mut std::ffi::c_void, flags: u32) -> i32; }
+    // SND_MEMORY | SND_NODEFAULT; synchronous playback retains the byte buffer.
+    if unsafe { PlaySoundW(wave.as_ptr().cast(), std::ptr::null_mut(), 0x0004 | 0x0002) } == 0 {
+        return Err("Не удалось воспроизвести ответ. Проверь устройство вывода.".into());
+    }
+    Ok(())
+}
+#[cfg(not(windows))]
+pub fn speak(_: &str, _: &VoiceSettings) -> Result<(),String> {
+    Err("Автономный голосовой вывод предусмотрен для Windows.".into())
+}
+pub fn launch(settings: VoiceSettings, hands_free: bool, tx: Sender<VoiceEvent>, repaint: eframe::egui::Context) -> Session {
+    let stop = Arc::new(AtomicBool::new(false));
+    let force = Arc::new(AtomicBool::new(false));
+    let (worker_stop, worker_force) = (stop.clone(), force.clone());
+    std::thread::spawn(move || {
+        let send = |event| { let _ = tx.send(event); repaint.request_repaint(); };
+        let report = |event: VoiceEvent| send(event);
+        let run = || -> Result<(), String> {
+            report(VoiceEvent::Status("Загружаю автономное распознавание…".into()));
+            let model = resource_root().join("models/ggml-base.bin");
+            let model = if model.exists() { model } else { resource_root().join("models/ggml-tiny.bin") };
+            let context = WhisperContext::new_with_params(model.to_string_lossy().as_ref(), WhisperContextParameters::default())
+                .map_err(|e| format!("Не удалось загрузить модель распознавания: {e}"))?;
+            let mut active_until: Option<Instant> = None;
+            while !worker_stop.load(Ordering::Relaxed) {
+                let forced = worker_force.swap(false, Ordering::Relaxed);
+                let active = forced || !hands_free || active_until.is_some_and(|t| t > Instant::now());
+                report(VoiceEvent::Status(if active {"Слушаю команду…".into()} else {format!("Жду обращения «{}»", settings.name)}));
+                let Some(audio) = record_utterance(&worker_stop, settings.sensitivity, Duration::from_secs(if active {12} else {30}))? else {
+                    if !hands_free { break; }
+                    active_until = None;
+                    continue;
+                };
+                if worker_stop.load(Ordering::Relaxed) { break; }
+                report(VoiceEvent::Status("Распознаю речь…".into()));
+                let transcript = transcribe(&context, &audio)?;
+                if worker_stop.load(Ordering::Relaxed) { break; }
+                let requested = worker_force.swap(false, Ordering::Relaxed);
+                let woke = has_wake_name(&transcript, &settings.name);
+                if !active && !woke && !requested { continue; }
+                report(VoiceEvent::Heard(transcript.clone()));
+                let intent = parse_intent(&transcript);
+                if woke && intent == VoiceIntent::Unknown && tokens(&transcript).len() <= tokens(&settings.name).len()+1 && hands_free {
+                    report(VoiceEvent::Status("Слушаю тебя".into()));
+                    if let Err(e) = speak("Слушаю тебя.", &settings) { report(VoiceEvent::Error(e)); }
+                    active_until = Some(Instant::now()+Duration::from_secs(16));
+                    continue;
+                }
+                let reply = spoken_reply(&intent);
+                report(VoiceEvent::Reply(intent, reply.clone()));
+                if !worker_stop.load(Ordering::Relaxed) {
+                    if let Err(e) = speak(&reply, &settings) { report(VoiceEvent::Error(e)); }
+                }
+                active_until = None;
+                if !hands_free { break; }
+            }
+            Ok(())
+        };
+        if let Err(e) = run() { send(VoiceEvent::Error(e)); }
+        send(VoiceEvent::Stopped);
+    });
+    Session { stop, force }
+}
 /// Normalize ordinary Russian spelling while preserving decimals in numeric tokens.
 fn tokens(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.to_lowercase().replace('ё', "е").chars().collect();
@@ -213,6 +373,11 @@ mod tests {
     }
     #[test] fn parses_split_three() {
         assert_eq!(parse_intent("раздели 1500000 на троих"), VoiceIntent::SplitLoot { amount: 1500000, players: 3 });
+    }
+    #[test] fn wakes_on_whole_custom_name() {
+        assert!(has_wake_name("Артём, привет", "АрТёМ"));
+        assert!(!has_wake_name("Я встретил артемия", "Артём"));
+        assert!(!has_wake_name("Василий", ""));
     }
     #[test] fn understands_russian_amounts() {
         assert_eq!(parse_intent("Василий, подели три миллиона на троих"), VoiceIntent::SplitLoot { amount: 3_000_000, players: 3 });

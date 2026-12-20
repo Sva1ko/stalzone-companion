@@ -1,249 +1,287 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eframe::egui;
-use std::sync::mpsc::{self, Receiver};
+use egui::{Color32,FontId,Align2,Pos2,Rect,Stroke,Vec2,Rounding};
+use serde::{Deserialize,Serialize};
+use std::{path::PathBuf,sync::{mpsc,atomic::Ordering}};
 mod voice;
+mod catalog;
+mod wallpaper;
+mod desktop;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Page { Home, Assistant, Calculator, Auction, Maps, Guide }
-
-struct StalzoneApp {
-    page: Page,
-    amount: String,
-    players: String,
-    note: String,
-    voice_busy: bool,
-    voice_status: String,
-    voice_rx: Option<Receiver<Result<String, String>>>,
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum Page { Home, Assistant, Calculator, Auction, Maps, Guide, Settings }
+impl Page {
+    fn title(self)->&'static str{match self{Self::Home=>"Обзор",Self::Assistant=>"Помощник",Self::Calculator=>"Делёж лута",Self::Auction=>"Аукцион",Self::Maps=>"Карты",Self::Guide=>"Энциклопедия",Self::Settings=>"Настройки"}}
+    fn color(self)->Color32{let (r,g,b)=match self{Self::Home=>(75,195,244),Self::Assistant=>(99,231,173),Self::Calculator=>(255,179,73),Self::Auction=>(254,209,94),Self::Maps=>(108,200,130),Self::Guide=>(190,153,243),Self::Settings=>(146,187,220)};Color32::from_rgb(r,g,b)}
 }
-
-impl Default for StalzoneApp {
-    fn default() -> Self {
-        Self { page: Page::Home, amount: "150000".into(), players: "3".into(), note: String::new(), voice_busy: false, voice_status: "Микрофон готов к запуску".into(), voice_rx: None }
+#[derive(Clone,Serialize,Deserialize)]
+#[serde(default)]
+struct Config { name:String, female:bool, volume:f32, sensitivity:f32, hotkey:String, animation:bool, wallpaper:String }
+impl Default for Config{
+    fn default()->Self{Self{name:"Василий".into(),female:false,volume:0.8,sensitivity:0.5,hotkey:"Alt+V".into(),animation:true,wallpaper:String::new()}}
+}
+impl Config{
+    fn load(dir:&std::path::Path)->Self{std::fs::read(dir.join("settings.json")).ok().and_then(|b|serde_json::from_slice(&b).ok()).unwrap_or_default()}
+    fn save(&self,dir:&std::path::Path)->Result<(),String>{
+        std::fs::create_dir_all(dir).map_err(|e|e.to_string())?;
+        let bytes=serde_json::to_vec_pretty(self).map_err(|e|e.to_string())?;
+        std::fs::write(dir.join("settings.json"),bytes).map_err(|e|e.to_string())
+    }
+    fn voice(&self)->voice::VoiceSettings{voice::VoiceSettings{name:self.name.clone(),female:self.female,volume:self.volume,sensitivity:self.sensitivity}}
+}
+fn app_dir()->PathBuf{std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("STALZONE Companion")}
+fn grouped(n:u64)->String{
+    let s=n.to_string();let mut result=String::new();
+    for(i,c)in s.chars().enumerate(){if i>0&&(s.len()-i)%3==0{result.push(' ');}result.push(c);}
+    result
+}
+struct App {
+    page:Page,dir:PathBuf,config:Config,draft:Config,settings_status:String,
+    amount:String,players:String,command:String,reply:String,transcript:String,status:String,
+    voice_rx:Option<mpsc::Receiver<voice::VoiceEvent>>,session:Option<voice::Session>,hands_free:bool,
+    catalog:catalog::Catalog,wallpaper:wallpaper::Wallpaper,desktop:desktop::Desktop,hidden:bool,
+}
+impl App{
+    fn new(ctx:&egui::Context)->Self{
+        let dir=app_dir();
+        let config=Config::load(&dir);
+        let mut desktop=desktop::Desktop::new(ctx);
+        let settings_status=desktop.register(&config.hotkey).err().or_else(|| desktop.error.clone()).unwrap_or_default();
+        Self{page:Page::Home,config:config.clone(),draft:config,settings_status,amount:"150000".into(),players:"3".into(),
+            command:String::new(),reply:String::new(),transcript:String::new(),status:"Микрофон выключен".into(),
+            voice_rx:None,session:None,hands_free:false,catalog:catalog::Catalog::new(dir.join("catalog")),dir,
+            wallpaper:wallpaper::Wallpaper::default(),desktop,hidden:false}
+    }
+    fn start(&mut self,ctx:&egui::Context,hands_free:bool){
+        if let Some(session)=&self.session{
+            if !session.stop.load(Ordering::Relaxed){session.force.store(true,Ordering::Relaxed);self.status="Слушаю следующую команду…".into();}
+            return;
+        }
+        if self.voice_rx.is_some(){return;}
+        let(tx,rx)=mpsc::channel();
+        self.voice_rx=Some(rx);
+        self.session=Some(voice::launch(self.config.voice(),hands_free,tx,ctx.clone()));
+        self.hands_free=hands_free;self.status="Запуск микрофона…".into();
+    }
+    fn stop(&mut self){
+        if let Some(session)=&self.session{session.stop.store(true,Ordering::Relaxed);self.status="Останавливаю микрофон…".into();}
+    }
+    fn toggle(&mut self,ctx:&egui::Context){
+        if self.session.is_some(){self.stop();}else{self.start(ctx,true);}
+    }
+    fn apply_intent(&mut self,intent:voice::VoiceIntent,reply:String){
+        self.reply=reply;
+        if let voice::VoiceIntent::SplitLoot{amount,players}=intent{
+            self.amount=amount.to_string(); self.players=players.to_string();
+        }
+    }
+    fn events(&mut self,ctx:&egui::Context){
+        while let Some(event)=self.desktop.poll(){match event{
+            desktop::Event::Show=>{self.hidden=false;ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));ctx.send_viewport_cmd(egui::ViewportCommand::Focus);}
+            desktop::Event::ToggleMic=>self.toggle(ctx),
+            desktop::Event::Exit=>{self.stop();ctx.send_viewport_cmd(egui::ViewportCommand::Close);}
+            desktop::Event::Hotkey=>self.start(ctx,false),
+        }}
+        let events:Vec<_>=self.voice_rx.as_ref().map(|r|r.try_iter().collect()).unwrap_or_default();
+        for event in events{match event{
+            voice::VoiceEvent::Status(s)=>self.status=s,
+            voice::VoiceEvent::Heard(s)=>self.transcript=s,
+            voice::VoiceEvent::Reply(intent,reply)=>self.apply_intent(intent,reply),
+            voice::VoiceEvent::Error(s)=>{self.status=s.clone();self.reply=format!("{} \n{}",self.reply,s);}
+            voice::VoiceEvent::Stopped=>{self.session=None;self.voice_rx=None;self.hands_free=false;if !self.status.starts_with("Не удалось")&&!self.status.starts_with("Нет доступа"){self.status="Микрофон выключен".into();}}
+        }}
+    }
+    fn hide(&mut self,ctx:&egui::Context){
+        self.wallpaper.unload();
+        if self.desktop.can_hide(){self.hidden=true;ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));}
+        else{ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));}
+    }
+    fn settings(&mut self,ui:&mut egui::Ui){
+        ui.heading("Голосовой помощник");
+        ui.label("Имя вызова (1–3 слова)");
+        ui.add(egui::TextEdit::singleline(&mut self.draft.name).hint_text("Василий").desired_width(240.));
+        ui.horizontal(|ui|{
+            ui.label("Голос");ui.selectable_value(&mut self.draft.female,false,"Мужской");ui.selectable_value(&mut self.draft.female,true,"Женский");
+        });
+        ui.add(egui::Slider::new(&mut self.draft.volume,0.0..=1.0).text("Громкость"));
+        ui.add(egui::Slider::new(&mut self.draft.sensitivity,0.0..=1.0).text("Чувствительность микрофона"));
+        ui.horizontal(|ui|{
+            if ui.add_enabled(self.voice_rx.is_none(),egui::Button::new("Проверить голос")).clicked(){
+                let settings=self.draft.voice();let ctx=ui.ctx().clone();let(tx,rx)=mpsc::channel();self.voice_rx=Some(rx);
+                std::thread::spawn(move||{
+                    if let Err(e)=voice::speak("Привет! Голосовой помощник готов к работе.",&settings){let _=tx.send(voice::VoiceEvent::Error(e));}
+                    let _=tx.send(voice::VoiceEvent::Stopped);ctx.request_repaint();
+                });
+            }
+            if ui.add_enabled(self.voice_rx.is_none(),egui::Button::new("Проверить микрофон")).clicked(){self.start(ui.ctx(),false);}
+        });
+        ui.separator();ui.heading("Глобальная клавиша");
+        ui.label("Сочетание работает и при свёрнутом приложении. Примеры: Ctrl+Q, Alt+V, F8.");
+        ui.add(egui::TextEdit::singleline(&mut self.draft.hotkey).desired_width(220.));
+        ui.separator();ui.heading("Фон приложения");
+        ui.checkbox(&mut self.draft.animation,"Анимировать фон");
+        ui.label("PNG / JPG / GIF до 32 МБ. Для GIF используется максимум 60 кадров. При сворачивании фон выгружается.");
+        ui.horizontal(|ui|{
+            if ui.button("Выбрать свой фон").clicked(){
+                #[cfg(windows)]
+                if let Some(path)=rfd::FileDialog::new().add_filter("Файлы фона",&["png","jpg","jpeg","gif"]).pick_file(){
+                    match wallpaper::import(&path,&self.dir){Ok(p)=>{self.draft.wallpaper=p;self.settings_status="Фон выбран. Нажми «Сохранить».".into();},Err(e)=>self.settings_status=e}
+                }
+            }
+            if ui.button("Стандартный фон").clicked(){self.draft.wallpaper.clear();}
+        });
+        ui.add_space(12.);
+        if ui.button(egui::RichText::new("Сохранить настройки").strong()).clicked(){
+            self.draft.name=self.draft.name.trim().to_owned();
+            let parts=self.draft.name.split_whitespace().count();
+            if parts==0||parts>3||self.draft.name.chars().count()>36||!self.draft.name.chars().all(|c|c.is_alphabetic()||c.is_whitespace()){
+                self.settings_status="Имя: от одного до трёх слов, только буквы.".into();
+            }else if let Err(e)=self.desktop.register(self.draft.hotkey.trim()){self.settings_status=e;}
+            else if let Err(e)=self.draft.save(&self.dir){self.settings_status=format!("Не удалось сохранить: {e}");}
+            else {
+                self.wallpaper.unload();
+                self.config=self.draft.clone();
+                self.settings_status="Настройки сохранены. Изменения голоса и имени применяются при следующем запуске микрофона.".into();
+            }
+        }
+        if !self.settings_status.is_empty(){ui.label(&self.settings_status);}
+        if let Some(error)=&self.wallpaper.error{ui.colored_label(Color32::LIGHT_RED,error);}
+    }
+    fn assistant(&mut self,ui:&mut egui::Ui){
+        ui.heading(format!("{} — голосовой помощник",self.config.name));
+        ui.label("Работает локально. Голосовые записи не отправляются через интернет.");
+        ui.add_space(16.);
+        egui::Frame::none().fill(Color32::from_rgba_unmultiplied(25,65,68,230)).rounding(Rounding::same(18.)).inner_margin(18.).show(ui,|ui|{
+            ui.heading(egui::RichText::new(&self.status).color(Page::Assistant.color()));
+            ui.horizontal_wrapped(|ui|{
+                if ui.button("Сказать команду").clicked(){self.start(ui.ctx(),false);}
+                if ui.add_enabled(self.session.is_none(),egui::Button::new("Слушать по имени")).clicked(){self.start(ui.ctx(),true);}
+                if ui.add_enabled(self.session.is_some(),egui::Button::new("Выключить микрофон")).clicked(){self.stop();}
+            });
+            ui.label(format!("Горячая клавиша: {}  •  {}",self.config.hotkey,if self.hands_free{"ожидание имени"}else{"ручной вызов"}));
+        });
+        ui.add_space(14.);
+        ui.label(format!("Пример: «{}, подели три миллиона на троих».",self.config.name));
+        if !self.transcript.is_empty(){ui.label(egui::RichText::new("Распознано").small());ui.label(&self.transcript);}
+        if !self.reply.is_empty(){ui.label(egui::RichText::new("Ответ").color(Page::Assistant.color()).strong());ui.label(&self.reply);}
+        ui.separator();
+        ui.label("Текстовая команда");
+        ui.horizontal(|ui|{
+            ui.add(egui::TextEdit::singleline(&mut self.command).desired_width(340.).hint_text("Раздели три миллиона на троих"));
+            if ui.button("Выполнить").clicked(){
+                let intent=voice::parse_intent(&self.command);let reply=voice::spoken_reply(&intent);self.apply_intent(intent,reply);
+            }
+        });
+    }
+    fn calculator(&mut self,ui:&mut egui::Ui){
+        ui.heading("Делёж выручки");
+        egui::Frame::none().fill(Color32::from_rgba_unmultiplied(40,54,70,230)).rounding(18.).inner_margin(22.).show(ui,|ui|{
+            ui.label("Общая сумма продажи");
+            ui.add(egui::TextEdit::singleline(&mut self.amount).desired_width(260.));
+            ui.label("Количество игроков (1–20)");
+            ui.add(egui::TextEdit::singleline(&mut self.players).desired_width(120.));
+            let amount=self.amount.replace(' ',"").trim().parse::<u64>();
+            let count=self.players.trim().parse::<u64>();
+            match(amount,count){
+                (Ok(total),Ok(n))if(1..=20).contains(&n)=>{
+                    ui.add_space(12.);
+                    ui.label(egui::RichText::new(grouped(total/n)).size(38.).color(Page::Calculator.color()).strong());
+                    ui.label(format!("На каждого • остаток {}",grouped(total%n)));
+                }
+                _=>{ui.colored_label(Color32::LIGHT_RED,"Введите целую сумму и количество от 1 до 20");}
+            }
+        });
+    }
+    fn home(&mut self,ui:&mut egui::Ui){
+        ui.heading(egui::RichText::new("Твой напарник в Зоне").size(33.).strong());
+        ui.label("STALZONE Companion · RU");
+        ui.add_space(20.);
+        ui.columns(2,|cols|{
+            for(i,(page,desc))in[(Page::Assistant,"Голосовые и текстовые команды"),(Page::Calculator,"Быстрый делёж выручки"),(Page::Auction,"Поиск предметов и мониторинг"),(Page::Guide,"Официальные характеристики")].iter().enumerate(){
+                let ui=&mut cols[i%2];
+                egui::Frame::none().fill(Color32::from_rgba_unmultiplied(27,48,64,230)).rounding(18.).inner_margin(16.).show(ui,|ui|{
+                    ui.horizontal(|ui|{let (r,_)=ui.allocate_exact_size(Vec2::splat(44.),egui::Sense::hover());icon(ui.painter(),*page,r,1.);ui.heading(egui::RichText::new(page.title()).color(page.color()));});
+                    ui.label(*desc);
+                    if ui.button("Открыть").clicked(){self.page=*page;}
+                });
+                ui.add_space(12.);
+            }
+        });
     }
 }
-
-impl eframe::App for StalzoneApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.voice_busy {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+impl eframe::App for App{
+    fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame){
+        self.events(ctx);
+        if self.hidden || ctx.input(|i|i.viewport().minimized.unwrap_or(false)){
+            self.wallpaper.unload();
+            ctx.request_repaint_after(std::time::Duration::from_millis(300));
+            return;
         }
-        let voice_result = self.voice_rx.as_ref().and_then(|rx| rx.try_recv().ok());
-        if let Some(result) = voice_result {
-                self.voice_busy = false;
-                self.voice_rx = None;
-                match result {
-                    Ok(transcript) => {
-                        self.voice_status = format!("Распознано: {transcript}");
-                        match crate::voice::parse_intent(&transcript) {
-                            crate::voice::VoiceIntent::SplitLoot { amount, players } => {
-                                self.amount = amount.to_string();
-                                self.players = players.to_string();
-                                if let Some((each, remainder)) = crate::voice::split_evenly(amount, players) {
-                                    self.note = format!("Каждому по {each}. Остаток: {remainder}.");
-                                    self.page = Page::Calculator;
-                                }
-                            }
-                            crate::voice::VoiceIntent::Help => {
-                                self.note = "Я могу делить добычу. Скажи: «СТАЛ, раздели 800000 на двоих».".into();
-                            }
-                            crate::voice::VoiceIntent::Unknown => {
-                                self.note = format!("Услышал: {transcript}. Пока не знаю эту команду.");
-                            }
-                        }
-                    }
-                    Err(error) => self.voice_status = error,
-                }
-        }
-        let dark = egui::Color32::from_rgb(13, 16, 20);
-        let panel = egui::Color32::from_rgb(22, 27, 33);
-        let red = egui::Color32::from_rgb(220, 55, 62);
-        let muted = egui::Color32::from_rgb(145, 155, 165);
-        ctx.set_visuals(egui::Visuals::dark());
-        ctx.style_mut(|s| {
-            s.visuals.window_fill = dark;
-            s.visuals.panel_fill = dark;
-            s.visuals.widgets.noninteractive.bg_fill = panel;
-            s.visuals.selection.bg_fill = red;
-            s.spacing.item_spacing = egui::vec2(12.0, 12.0);
+        egui::SidePanel::left("nav").exact_width(212.).frame(egui::Frame::none().fill(Color32::from_rgb(15,35,49)).inner_margin(12.)).show(ctx,|ui|{
+            ui.heading(egui::RichText::new("STALZONE").color(Color32::from_rgb(109,230,191)).strong());
+            ui.label(egui::RichText::new("COMPANION").size(12.).color(Color32::from_rgb(148,185,201)));
+            ui.add_space((ui.available_height()-395.).max(0.)/2.);
+            for page in [Page::Home,Page::Assistant,Page::Calculator,Page::Auction,Page::Maps,Page::Guide]{
+                if nav(ui,page,self.page==page){self.page=page;}
+            }
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min),|ui|{
+                if nav(ui,Page::Settings,self.page==Page::Settings){self.page=Page::Settings;}
+                ui.label(egui::RichText::new("v0.2.0  •  RU").small().color(Color32::GRAY));
+            });
         });
-
-        egui::SidePanel::left("navigation").exact_width(218.0).frame(egui::Frame::none().fill(panel).inner_margin(18.0)).show(ctx, |ui| {
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("◈").size(30.0).color(red).strong());
-                ui.vertical(|ui| {
-                    ui.label(egui::RichText::new("STALZONE").size(20.0).strong());
-                    ui.label(egui::RichText::new("COMPANION").size(10.0).color(muted).strong());
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(Color32::from_rgb(16,28,43)).inner_margin(24.)).show(ctx,|ui|{
+            self.wallpaper.paint(ui,&self.config.wallpaper,self.config.animation);
+            ui.horizontal(|ui|{
+                ui.heading(egui::RichText::new(self.page.title()).size(20.).color(self.page.color()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                    if ui.button("Свернуть в трей").clicked(){self.hide(ctx);}
+                    ui.label(egui::RichText::new(if self.session.is_some(){"● Микрофон включён"}else{"○ Микрофон выключен"}).small().color(if self.session.is_some(){Page::Assistant.color()}else{Color32::LIGHT_GRAY}));
                 });
             });
-            ui.add_space(32.0);
-            ui.label(egui::RichText::new("РАЗДЕЛЫ").size(10.0).color(muted).strong());
-            ui.add_space(8.0);
-            for (page, icon, title) in [
-                (Page::Home, "⌂", "Обзор"),
-                (Page::Assistant, "◉", "Помощник"),
-                (Page::Calculator, "％", "Делёж добычи"),
-                (Page::Auction, "⇄", "Аукцион"),
-                (Page::Maps, "⌖", "Карты"),
-                (Page::Guide, "▤", "База знаний"),
-            ] {
-                let selected = self.page == page;
-                let fill = if selected { egui::Color32::from_rgb(54, 29, 34) } else { panel };
-                let response = ui.add_sized([ui.available_width(), 42.0], egui::Button::new(
-                    egui::RichText::new(format!("{icon}    {title}")).size(14.0)
-                        .color(if selected { egui::Color32::WHITE } else { muted })
-                ).fill(fill).stroke(egui::Stroke::NONE));
-                if response.clicked() { self.page = page; }
-            }
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                ui.label(egui::RichText::new("EARLY BUILD  •  v0.1.0").size(10.0).color(muted));
-                ui.label(egui::RichText::new("Локальное приложение").size(11.0).color(muted));
+            ui.add_space(16.);
+            egui::ScrollArea::vertical().id_salt("content").show(ui,|ui|match self.page{
+                Page::Home=>self.home(ui),
+                Page::Assistant=>self.assistant(ui),
+                Page::Calculator=>self.calculator(ui),
+                Page::Auction=>self.catalog.show(ui,true),
+                Page::Guide=>self.catalog.show(ui,false),
+                Page::Maps=>{ui.heading("Карты Зоны");ui.label("Проверенный источник карт пока не подключён. Не показываем выдуманные локации и маршруты.");},
+                Page::Settings=>self.settings(ui),
             });
-        });
-
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(dark).inner_margin(egui::Margin::same(28.0))).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(match self.page {
-                    Page::Home => "ТВОЙ ПОМОЩНИК В ЗОНЕ",
-                    Page::Assistant => "ГОЛОСОВОЙ И ТЕКСТОВЫЙ ПОМОЩНИК",
-                    Page::Calculator => "РАСПРЕДЕЛЕНИЕ ДОБЫЧИ",
-                    Page::Auction => "МОНИТОРИНГ АУКЦИОНА",
-                    Page::Maps => "КАРТЫ ЛОКАЦИЙ",
-                    Page::Guide => "БАЗА ЗНАНИЙ",
-                }).size(11.0).color(red).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new("●  СИСТЕМА ГОТОВА").size(10.0).color(egui::Color32::from_rgb(105, 190, 130)));
-                });
-            });
-            ui.add_space(18.0);
-            match self.page {
-                Page::Home => self.home(ui, panel, red, muted),
-                Page::Assistant => self.assistant(ui, panel, muted),
-                Page::Calculator => self.calculator(ui, panel, red, muted),
-                Page::Auction => self.placeholder(ui, panel, "Данные аукциона пока не подключены", "Для реального мониторинга нужен проверенный источник рыночных данных. Приложение не будет выдумывать цены или выдавать фиктивные котировки."),
-                Page::Maps => self.placeholder(ui, panel, "Интерактивная карта готовится", "Добавим северные и южные локации, фильтры и маркеры. Нужны проверенные данные карты STALZONE, чтобы не показывать неверные маршруты."),
-                Page::Guide => self.placeholder(ui, panel, "Полевой справочник", "Здесь появятся стартовые советы, экипировка, экономика, опасности локаций и ответы для новичков."),
-            }
         });
     }
 }
-
-impl StalzoneApp {
-    fn card(ui: &mut egui::Ui, panel: egui::Color32, title: &str, body: &str) {
-        egui::Frame::none().fill(panel).rounding(egui::Rounding::same(12.0)).inner_margin(18.0).show(ui, |ui| {
-            ui.set_min_width(180.0);
-            ui.label(egui::RichText::new(title).size(15.0).strong());
-            ui.add_space(7.0);
-            ui.label(egui::RichText::new(body).size(12.0).color(egui::Color32::from_rgb(155, 165, 175)));
-        });
-    }
-
-    fn home(&mut self, ui: &mut egui::Ui, panel: egui::Color32, red: egui::Color32, muted: egui::Color32) {
-        ui.heading(egui::RichText::new("Добро пожаловать в Зону.").size(30.0).strong());
-        ui.label(egui::RichText::new("Инструменты отряда — в одном окне. Без лишних переходов.").color(muted));
-        ui.add_space(24.0);
-        ui.columns(2, |cols| {
-            Self::card(&mut cols[0], panel, "◉  Помощник", "Подсказки новичкам и быстрые ответы по игре.");
-            Self::card(&mut cols[1], panel, "％  Делёж добычи", "Раздели выручку между участниками отряда.");
-        });
-        ui.add_space(12.0);
-        ui.columns(2, |cols| {
-            Self::card(&mut cols[0], panel, "⇄  Аукцион", "Подключение источника цен — следующий этап.");
-            Self::card(&mut cols[1], panel, "⌖  Карты", "Северные и южные локации — следующий этап.");
-        });
-        ui.add_space(22.0);
-        ui.label(egui::RichText::new("БЫСТРЫЙ СТАРТ").size(11.0).color(red).strong());
-        ui.label("Начни с калькулятора: введи общую сумму продажи и количество игроков.");
-    }
-
-    fn assistant(&mut self, ui: &mut egui::Ui, panel: egui::Color32, muted: egui::Color32) {
-        Self::card(ui, panel, "STAL — напарник отряда", "Нажми кнопку записи, произнеси команду, и встроенная модель Whisper распознает русскую речь локально. Интернет и языковые пакеты Windows не нужны.");
-        ui.add_space(12.0);
-        let button_text = if self.voice_busy { "●  СЛУШАЮ  ·  ДО 5 СЕКУНД" } else { "🎙  НАЖМИ И СКАЖИ КОМАНДУ" };
-        if ui.add_enabled(!self.voice_busy, egui::Button::new(button_text).min_size(egui::vec2(280.0, 48.0))).clicked() {
-            let model_path = std::env::current_exe().ok()
-                .and_then(|p| p.parent().map(|d| d.join("models").join("ggml-tiny.bin")))
-                .unwrap_or_else(|| std::path::PathBuf::from("models/ggml-tiny.bin"));
-            let (tx, rx) = mpsc::channel();
-            self.voice_rx = Some(rx);
-            self.voice_busy = true;
-            self.voice_status = "Запись началась. Говори сейчас…".into();
-            std::thread::spawn(move || {
-                let result = crate::voice::record_and_transcribe(&model_path, 5);
-                let _ = tx.send(result);
-            });
-        }
-        ui.label(egui::RichText::new(&self.voice_status).size(12.0).color(muted));
-        ui.add_space(14.0);
-        ui.label(egui::RichText::new("КОМАНДЫ ДЛЯ ПРОВЕРКИ").color(muted).size(11.0).strong());
-        ui.label("Введи фразу так, как её должен распознать микрофон:");
-        ui.text_edit_singleline(&mut self.note);
-        if ui.button("Обработать команду").clicked() && !self.note.trim().is_empty() {
-            match crate::voice::parse_intent(&self.note) {
-                crate::voice::VoiceIntent::SplitLoot { amount, players } => {
-                    if let Some((each, remainder)) = crate::voice::split_evenly(amount, players) {
-                        self.note = format!("Результат: каждому по {each}. Остаток: {remainder}.");
-                        self.page = Page::Calculator;
-                        self.amount = amount.to_string();
-                        self.players = players.to_string();
-                    }
-                }
-                crate::voice::VoiceIntent::Help => {
-                    self.note = "Я умею делить добычу голосовой командой. Например: «СТАЛ, раздели 800000 на двоих».".into();
-                }
-                crate::voice::VoiceIntent::Unknown => {
-                    self.note = "Команду не понял. Попробуй: «СТАЛ, раздели 800000 на двоих».".into();
-                }
-            }
-        }
-        ui.add_space(12.0);
-        ui.label(egui::RichText::new("МИКРОФОН И РЕЧЬ").color(muted).size(11.0).strong());
-        ui.label("Голосовой ввод уже подключён. Голосовой ответ и активация по имени STAL — следующие этапы разработки.");
-        ui.add_space(8.0);
-        ui.label(egui::RichText::new("План: встроенная русская модель распознавания + системный аудиовывод. Все ресурсы будут упакованы в установщик приложения.").size(11.0).color(muted));
-    }
-
-    fn calculator(&mut self, ui: &mut egui::Ui, panel: egui::Color32, red: egui::Color32, muted: egui::Color32) {
-        ui.label(egui::RichText::new("Узнай, сколько получает каждый участник.").color(muted));
-        ui.add_space(14.0);
-        egui::Frame::none().fill(panel).rounding(egui::Rounding::same(14.0)).inner_margin(22.0).show(ui, |ui| {
-            ui.set_max_width(520.0);
-            ui.label("ОБЩАЯ СУММА ПОСЛЕ ПРОДАЖИ");
-            ui.add(egui::TextEdit::singleline(&mut self.amount).hint_text("Например: 150000").desired_width(f32::INFINITY));
-            ui.add_space(12.0);
-            ui.label("КОЛИЧЕСТВО ИГРОКОВ");
-            ui.add(egui::TextEdit::singleline(&mut self.players).hint_text("2 или 3").desired_width(120.0));
-            ui.add_space(18.0);
-            let amount = self.amount.trim().replace(' ', "").parse::<u64>();
-            let players = self.players.trim().parse::<u64>();
-            match (amount, players) {
-                (Ok(total), Ok(count)) if count > 0 && count <= 20 => {
-                    let each = total / count;
-                    let remainder = total % count;
-                    ui.label(egui::RichText::new(format!("{each}")).size(32.0).strong().color(red));
-                    ui.label(format!("На каждого игрока • остаток: {remainder}"));
-                    if remainder > 0 {
-                        ui.label(egui::RichText::new("Остаток можно оставить в общем фонде или распределить вручную.").size(11.0).color(muted));
-                    }
-                }
-                _ => { ui.label(egui::RichText::new("Введи целую сумму и количество игроков от 1 до 20.").color(red)); }
-            }
-        });
-    }
-
-    fn placeholder(&self, ui: &mut egui::Ui, panel: egui::Color32, title: &str, body: &str) {
-        Self::card(ui, panel, title, body);
+fn nav(ui:&mut egui::Ui,page:Page,selected:bool)->bool{
+    let(rect,response)=ui.allocate_exact_size(Vec2::new(ui.available_width(),49.),egui::Sense::click());
+    let hover=ui.ctx().animate_bool(response.id,response.hovered()||selected);
+    let p=ui.painter();
+    p.rect_filled(rect,Rounding::same(13.),Color32::from_rgba_unmultiplied(70,150,185,(12.+hover*65.) as u8));
+    if selected{p.rect_filled(Rect::from_min_size(rect.min+Vec2::new(0.,8.),Vec2::new(4.,33.)),Rounding::same(2.),page.color());}
+    let r=Rect::from_center_size(Pos2::new(rect.left()+27.,rect.center().y),Vec2::splat(36.+hover*5.));
+    icon(p,page,r,hover);
+    p.text(Pos2::new(rect.left()+57.,rect.center().y),Align2::LEFT_CENTER,page.title(),FontId::proportional(14.),if selected||response.hovered(){Color32::WHITE}else{Color32::from_rgb(182,204,218)});
+    if response.hovered(){ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);}
+    response.clicked()
+}
+fn icon(p:&egui::Painter,page:Page,r:Rect,hover:f32){
+    let c=page.color();let center=r.center();let s=r.width()/40.;
+    p.rect_filled(r,Rounding::same(11.),Color32::from_rgba_unmultiplied(c.r(),c.g(),c.b(),(35.+hover*25.) as u8));
+    let point=|x:f32,y:f32|center+Vec2::new(x*s,y*s);
+    let stroke=Stroke::new(2.*s,c);
+    let line=|a:(f32,f32),b:(f32,f32)|{p.line_segment([point(a.0,a.1),point(b.0,b.1)],stroke);};
+    let box_at=|x:f32,y:f32,w:f32,h:f32|Rect::from_center_size(point(x,y),Vec2::new(w*s,h*s));
+    match page{
+        Page::Home=>{p.circle_stroke(center,12.*s,stroke);p.circle_stroke(center,6.*s,stroke);line((0.,-13.),(0.,13.));line((-13.,0.),(13.,0.));p.circle_filled(point(5.,-6.),2.5*s,c);}
+        Page::Assistant=>{p.rect_filled(box_at(0.,-4.,10.,15.),Rounding::same(5.),c);p.circle_stroke(point(0.,-1.),10.*s,stroke);line((0.,9.),(0.,15.));line((-6.,15.),(6.,15.));}
+        Page::Calculator=>{p.rect_stroke(box_at(0.,3.,21.,21.),Rounding::same(5.),stroke);p.rect_stroke(box_at(0.,-10.,10.,6.),Rounding::same(3.),stroke);p.circle_filled(point(0.,3.),5.*s,c);line((-7.,11.),(7.,11.));}
+        Page::Auction=>{p.rect_filled(box_at(0.,-8.,26.,7.),Rounding::same(2.),c);line((-12.,-5.),(-12.,10.));line((12.,-5.),(12.,10.));p.rect_filled(box_at(0.,10.,26.,5.),Rounding::same(2.),c);p.circle_stroke(point(-4.,3.),4.*s,stroke);p.circle_stroke(point(5.,3.),4.*s,stroke);}
+        Page::Maps=>{p.rect_stroke(box_at(0.,0.,24.,23.),Rounding::same(4.),stroke);line((-4.,-10.),(-4.,10.));line((4.,-10.),(4.,10.));p.circle_filled(point(7.,-4.),5.*s,c);line((7.,0.),(7.,5.));}
+        Page::Guide=>{p.rect_stroke(box_at(0.,0.,24.,23.),Rounding::same(3.),stroke);line((0.,-10.),(0.,10.));for y in [-5.,0.,5.]{line((-9.,y),(-3.,y));line((3.,y),(9.,y));}}
+        Page::Settings=>{p.circle_stroke(center,9.*s,stroke);p.circle_filled(center,3.*s,c);for i in 0..8{let a=i as f32*std::f32::consts::TAU/8.;line((a.cos()*10.,a.sin()*10.),(a.cos()*14.,a.sin()*14.));}}
     }
 }
-
-fn main() -> eframe::Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("STALZONE Companion")
-            .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([900.0, 620.0]),
-        ..Default::default()
-    };
-    eframe::run_native("STALZONE Companion", options, Box::new(|_cc| Ok(Box::new(StalzoneApp::default()))))
+fn main()->eframe::Result<()>{
+    let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_title("STALZONE Companion").with_inner_size([1180.,760.]).with_min_inner_size([930.,650.]),..Default::default()};
+    eframe::run_native("STALZONE Companion",options,Box::new(|cc|{cc.egui_ctx.set_visuals(egui::Visuals::dark());Ok(Box::new(App::new(&cc.egui_ctx)))}))
 }

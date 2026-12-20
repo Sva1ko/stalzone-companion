@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eframe::egui;
+use std::sync::mpsc::{self, Receiver};
 mod voice;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -11,16 +12,47 @@ struct StalzoneApp {
     amount: String,
     players: String,
     note: String,
+    voice_busy: bool,
+    voice_status: String,
+    voice_rx: Option<Receiver<Result<String, String>>>,
 }
 
 impl Default for StalzoneApp {
     fn default() -> Self {
-        Self { page: Page::Home, amount: "150000".into(), players: "3".into(), note: String::new() }
+        Self { page: Page::Home, amount: "150000".into(), players: "3".into(), note: String::new(), voice_busy: false, voice_status: "Микрофон готов к запуску".into(), voice_rx: None }
     }
 }
 
 impl eframe::App for StalzoneApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(rx) = &self.voice_rx {
+            if let Ok(result) = rx.try_recv() {
+                self.voice_busy = false;
+                self.voice_rx = None;
+                match result {
+                    Ok(transcript) => {
+                        self.voice_status = format!("Распознано: {transcript}");
+                        match crate::voice::parse_intent(&transcript) {
+                            crate::voice::VoiceIntent::SplitLoot { amount, players } => {
+                                self.amount = amount.to_string();
+                                self.players = players.to_string();
+                                if let Some((each, remainder)) = crate::voice::split_evenly(amount, players) {
+                                    self.note = format!("Каждому по {each}. Остаток: {remainder}.");
+                                    self.page = Page::Calculator;
+                                }
+                            }
+                            crate::voice::VoiceIntent::Help => {
+                                self.note = "Я могу делить добычу. Скажи: «СТАЛ, раздели 800000 на двоих».".into();
+                            }
+                            crate::voice::VoiceIntent::Unknown => {
+                                self.note = format!("Услышал: {transcript}. Пока не знаю эту команду.");
+                            }
+                        }
+                    }
+                    Err(error) => self.voice_status = error,
+                }
+            }
+        }
         let dark = egui::Color32::from_rgb(13, 16, 20);
         let panel = egui::Color32::from_rgb(22, 27, 33);
         let red = egui::Color32::from_rgb(220, 55, 62);
@@ -124,7 +156,23 @@ impl StalzoneApp {
     }
 
     fn assistant(&mut self, ui: &mut egui::Ui, panel: egui::Color32, muted: egui::Color32) {
-        Self::card(ui, panel, "STAL — напарник отряда", "Гибридная схема: локальные команды работают без интернета; сложные ответы будут подключаться через онлайн-сервис. Никаких отдельных установок для пользователя — голосовая модель будет включена в установщик.");
+        Self::card(ui, panel, "STAL — напарник отряда", "Русское распознавание Whisper работает локально. Модель будет поставляться вместе с приложением — отдельные языковые пакеты Windows не нужны.");
+        ui.add_space(12.0);
+        let button_text = if self.voice_busy { "●  СЛУШАЮ  ·  ДО 5 СЕКУНД" } else { "🎙  НАЖМИ И СКАЖИ КОМАНДУ" };
+        if ui.add_enabled(!self.voice_busy, egui::Button::new(button_text).min_size(egui::vec2(280.0, 48.0))).clicked() {
+            let model_path = std::env::current_exe().ok()
+                .and_then(|p| p.parent().map(|d| d.join("models").join("ggml-tiny.bin")))
+                .unwrap_or_else(|| std::path::PathBuf::from("models/ggml-tiny.bin"));
+            let (tx, rx) = mpsc::channel();
+            self.voice_rx = Some(rx);
+            self.voice_busy = true;
+            self.voice_status = "Запись началась. Говори сейчас…".into();
+            std::thread::spawn(move || {
+                let result = crate::voice::record_and_transcribe(&model_path, 5);
+                let _ = tx.send(result);
+            });
+        }
+        ui.label(egui::RichText::new(&self.voice_status).size(12.0).color(muted));
         ui.add_space(14.0);
         ui.label(egui::RichText::new("КОМАНДЫ ДЛЯ ПРОВЕРКИ").color(muted).size(11.0).strong());
         ui.label("Введи фразу так, как её должен распознать микрофон:");

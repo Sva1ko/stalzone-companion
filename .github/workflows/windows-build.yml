@@ -26,11 +26,16 @@ jobs:
           if ((Get-Item "models/ggml-tiny.bin").Length -lt 50000000) { throw "Whisper model download is incomplete" }
       - name: Build release
         run: cargo build --release
-      - name: Upload executable
+      - name: Assemble portable application
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "dist/models" | Out-Null
+          Copy-Item "target/release/stalzone-companion.exe" "dist/stalzone-companion.exe"
+          Copy-Item "models/ggml-tiny.bin" "dist/models/ggml-tiny.bin"
+          Compress-Archive -Path "dist/*" -DestinationPath "stalzone-companion-windows.zip" -Force
+      - name: Upload portable application
         uses: actions/upload-artifact@v4
         with:
           name: stalzone-companion-windows
-          path: |
-            target/release/stalzone-companion.exe
-            models/ggml-tiny.bin
+          path: stalzone-companion-windows.zip
           if-no-files-found: error

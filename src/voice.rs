@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::{path::Path, sync::{Arc, Mutex}, time::Duration};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6,6 +7,50 @@ pub enum VoiceIntent {
     SplitLoot { amount: u64, players: u64 },
     Help,
     Unknown,
+}
+
+/// Records a short push-to-talk sample from the default Windows microphone,
+/// converts it to mono 16 kHz, then transcribes it with the bundled model.
+pub fn record_and_transcribe(model_path: &Path, seconds: u64) -> Result<String, String> {
+    let host = cpal::default_host();
+    let device = host.default_input_device().ok_or("Микрофон не найден. Подключи микрофон и проверь разрешения Windows.")?;
+    let supported = device.default_input_config().map_err(|e| format!("Не удалось открыть настройки микрофона: {e}"))?;
+    let sample_rate = supported.sample_rate().0 as usize;
+    let channels = supported.channels() as usize;
+    let config: cpal::StreamConfig = supported.clone().into();
+    let samples = Arc::new(Mutex::new(Vec::<f32>::new()));
+    let buffer = samples.clone();
+    let err_fn = |err| eprintln!("Microphone stream error: {err}");
+    let stream = match supported.sample_format() {
+        cpal::SampleFormat::F32 => device.build_input_stream(&config, move |data: &[f32], _| {
+            if let Ok(mut out) = buffer.lock() { out.extend_from_slice(data); }
+        }, err_fn, None),
+        cpal::SampleFormat::I16 => device.build_input_stream(&config, move |data: &[i16], _| {
+            if let Ok(mut out) = buffer.lock() { out.extend(data.iter().map(|v| *v as f32 / i16::MAX as f32)); }
+        }, err_fn, None),
+        cpal::SampleFormat::U16 => device.build_input_stream(&config, move |data: &[u16], _| {
+            if let Ok(mut out) = buffer.lock() { out.extend(data.iter().map(|v| (*v as f32 / u16::MAX as f32) * 2.0 - 1.0)); }
+        }, err_fn, None),
+        format => return Err(format!("Формат микрофона {format:?} пока не поддерживается."),
+    }.map_err(|e| format!("Не удалось запустить микрофон: {e}"))?;
+    stream.play().map_err(|e| format!("Windows не разрешила доступ к микрофону: {e}"))?;
+    std::thread::sleep(Duration::from_secs(seconds.clamp(2, 10)));
+    drop(stream);
+    let captured = samples.lock().map_err(|_| "Ошибка буфера микрофона")?.clone();
+    if captured.is_empty() { return Err("Микрофон не передал аудиоданные.".into()); }
+
+    let mono: Vec<f32> = captured.chunks(channels).map(|frame| {
+        frame.iter().copied().sum::<f32>() / frame.len().max(1) as f32
+    }).collect();
+    let target_len = mono.len().saturating_mul(16_000) / sample_rate.max(1);
+    let resampled: Vec<f32> = (0..target_len).map(|i| {
+        let source = i as f32 * sample_rate as f32 / 16_000.0;
+        let left = source.floor() as usize;
+        let right = (left + 1).min(mono.len() - 1);
+        let fraction = source - left as f32;
+        mono[left.min(mono.len()-1)] * (1.0 - fraction) + mono[right] * fraction
+    }).collect();
+    transcribe_russian(&resampled, model_path)
 }
 
 /// Converts captured mono 16 kHz audio samples to Russian text using the

@@ -25,6 +25,9 @@ impl Default for StalzoneApp {
 
 impl eframe::App for StalzoneApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.voice_busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         let voice_result = self.voice_rx.as_ref().and_then(|rx| rx.try_recv().ok());
         if let Some(result) = voice_result {
                 self.voice_busy = false;

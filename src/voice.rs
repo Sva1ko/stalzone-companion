@@ -72,7 +72,8 @@ pub fn transcribe_russian(samples: &[f32], model_path: &Path) -> Result<String, 
     params.set_print_timestamps(false);
     state.full(params, samples).map_err(|e| format!("Ошибка распознавания речи: {e}"))?;
     let mut transcript = String::new();
-    let segment_count = state.full_n_segments();
+    let segment_count = state.full_n_segments()
+        .map_err(|e| format!("Не удалось получить число сегментов: {e}"))?;
     for index in 0..segment_count {
         let text = state.full_get_segment_text(index)
             .map_err(|e| format!("Не удалось прочитать сегмент речи: {e}"))?;

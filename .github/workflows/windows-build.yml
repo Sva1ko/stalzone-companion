@@ -22,6 +22,16 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+      - name: Fetch official RU item snapshot
+        uses: actions/checkout@v4
+        with:
+          repository: EXBO-Studio/stalzone-database
+          ref: f8a4073d45d930cb605228c39acb684b314974dd
+          path: exbo-data
+          sparse-checkout: |
+            ru/items
+            ru/icons
+          persist-credentials: false
       - name: Download bundled Russian speech model
         shell: pwsh
         run: |
@@ -30,6 +40,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Whisper download failed" }
           if ((Get-FileHash models/ggml-base.bin -Algorithm SHA256).Hash.ToLower() -ne "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe") { throw "Whisper checksum mismatch" }
       - name: Run Rust tests
+        env:
+          EXBO_DB_ROOT: exbo-data/ru
         run: cargo test --all-targets
       - name: Build release
         run: cargo build --release
@@ -57,11 +69,29 @@ jobs:
             curl.exe -fL --retry 3 "$root/MODEL_CARD" -o "dist/licenses/$($voice.dest)-MODEL_CARD.txt"
             if ($LASTEXITCODE -ne 0) { throw "Voice attribution download failed" }
           }
-          curl.exe -fL --retry 3 "https://raw.githubusercontent.com/EXBO-Studio/stalzone-database/main/ru/listing.json" -o dist/data/listing.json
-          if ($LASTEXITCODE -ne 0 -or (Get-Item dist/data/listing.json).Length -lt 50000) { throw "Official catalogue download failed" }
-          Get-Content dist/data/listing.json -Raw | ConvertFrom-Json | Out-Null
-          curl.exe -fL --retry 3 "https://raw.githubusercontent.com/EXBO-Studio/stalzone-database/main/LICENSE" -o dist/licenses/EXBO-LICENSE.txt
-          if ($LASTEXITCODE -ne 0) { throw "Catalogue license download failed" }
+          Copy-Item "exbo-data/ru/listing.json" "dist/data/listing.json"
+          $records = @(Get-Content "dist/data/listing.json" -Raw | ConvertFrom-Json)
+          if ($records.Count -lt 1000) { throw "Official catalogue is incomplete" }
+          $missing = 0
+          $iconCount = 0
+          foreach ($record in $records) {
+            foreach ($part in @("data","icon")) {
+              $relative = $record.$part.TrimStart('/')
+              if (!$relative -or $relative.Contains("..") -or $relative -notmatch '^(items|icons)/[A-Za-z0-9/_.-]+$') { throw "Invalid catalogue path: $relative" }
+              $src = Join-Path "exbo-data/ru" $relative
+              if (Test-Path -LiteralPath $src -PathType Leaf) {
+                $dest = Join-Path "dist/data" $relative
+                New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
+                Copy-Item -LiteralPath $src -Destination $dest
+                if ($part -eq "icon") { $iconCount++ }
+              } else {
+                if ($part -eq "data") { $missing++ }
+              }
+            }
+          }
+          if ($missing -gt 0 -or $iconCount -lt 1000) { throw "Incomplete offline catalogue: missing JSON=$missing, PNG=$iconCount" }
+          Copy-Item "exbo-data/LICENSE" "dist/licenses/EXBO-LICENSE.txt"
+          Set-Content "dist/data/SOURCE.txt" "EXBO-Studio/stalzone-database https://github.com/EXBO-Studio/stalzone-database ; snapshot f8a4073d45d930cb605228c39acb684b314974dd ; RU item listing, base details and PNG icons ; Apache-2.0."
           curl.exe -fL --retry 3 "https://raw.githubusercontent.com/openai/whisper/main/LICENSE" -o dist/licenses/Whisper-LICENSE.txt
           if ($LASTEXITCODE -ne 0) { throw "Whisper license download failed" }
           Copy-Item THIRD_PARTY.md dist/licenses/

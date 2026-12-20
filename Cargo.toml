@@ -1,6 +1,6 @@
 [package]
 name = "stalzone-companion"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "A native Windows companion toolkit for STALZONE"
 
@@ -18,3 +18,6 @@ ureq = { version = "2.12", default-features = true }
 global-hotkey = "0.6"
 tray-icon = "0.19"
 rfd = "0.15"
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"

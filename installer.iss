@@ -1,7 +1,7 @@
 [Setup]
 AppId={{5FBA392E-FF20-44DA-88F4-C9B5FC235404}
 AppName=STALZONE Companion
-AppVersion=0.2.0
+AppVersion=0.2.1
 DefaultDirName={localappdata}\Programs\STALZONE Companion
 DefaultGroupName=STALZONE Companion
 OutputDir=output
@@ -13,6 +13,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayIcon={app}\stalzone-companion.exe
 WizardStyle=modern
+SetupIconFile=assets\companion.ico
 CloseApplications=yes
 
 [Languages]
@@ -20,7 +21,7 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"; Flags: unchecked
+Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"
 
 [Files]
 Source: "dist\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

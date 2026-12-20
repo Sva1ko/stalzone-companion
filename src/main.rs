@@ -8,6 +8,7 @@ mod voice;
 mod catalog;
 mod wallpaper;
 mod desktop;
+mod maps;
 
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Page { Home, Assistant, Calculator, Auction, Maps, Guide, Settings }
@@ -40,7 +41,7 @@ struct App {
     page:Page,dir:PathBuf,config:Config,draft:Config,settings_status:String,
     amount:String,players:String,command:String,reply:String,transcript:String,status:String,
     voice_rx:Option<mpsc::Receiver<voice::VoiceEvent>>,session:Option<voice::Session>,hands_free:bool,
-    catalog:catalog::Catalog,wallpaper:wallpaper::Wallpaper,desktop:desktop::Desktop,hidden:bool,
+    catalog:catalog::Catalog,maps:maps::MapBoard,wallpaper:wallpaper::Wallpaper,desktop:desktop::Desktop,hidden:bool,
 }
 impl App{
     fn new(ctx:&egui::Context)->Self{
@@ -50,7 +51,7 @@ impl App{
         let settings_status=desktop.register(&config.hotkey).err().or_else(|| desktop.error.clone()).unwrap_or_default();
         Self{page:Page::Home,config:config.clone(),draft:config,settings_status,amount:"150000".into(),players:"3".into(),
             command:String::new(),reply:String::new(),transcript:String::new(),status:"Микрофон выключен".into(),
-            voice_rx:None,session:None,hands_free:false,catalog:catalog::Catalog::new(dir.join("catalog")),dir,
+            voice_rx:None,session:None,hands_free:false,catalog:catalog::Catalog::new(dir.join("catalog")),maps:maps::MapBoard::default(),dir,
             wallpaper:wallpaper::Wallpaper::default(),desktop,hidden:false}
     }
     fn start(&mut self,ctx:&egui::Context,hands_free:bool){
@@ -227,7 +228,7 @@ impl eframe::App for App{
             }
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min),|ui|{
                 if nav(ui,Page::Settings,self.page==Page::Settings){self.page=Page::Settings;}
-                ui.label(egui::RichText::new("v0.2.0  •  RU").small().color(Color32::GRAY));
+                ui.label(egui::RichText::new("v0.2.1  •  RU").small().color(Color32::GRAY));
             });
         });
         egui::CentralPanel::default().frame(egui::Frame::none().fill(Color32::from_rgb(16,28,43)).inner_margin(24.)).show(ctx,|ui|{
@@ -240,15 +241,16 @@ impl eframe::App for App{
                 });
             });
             ui.add_space(16.);
+            if self.page == Page::Maps { self.maps.ui(ui); } else {
             egui::ScrollArea::vertical().id_salt("content").show(ui,|ui|match self.page{
                 Page::Home=>self.home(ui),
                 Page::Assistant=>self.assistant(ui),
                 Page::Calculator=>self.calculator(ui),
                 Page::Auction=>self.catalog.show(ui,true),
                 Page::Guide=>self.catalog.show(ui,false),
-                Page::Maps=>{ui.heading("Карты Зоны");ui.label("Проверенный источник карт пока не подключён. Не показываем выдуманные локации и маршруты.");},
+                Page::Maps=>{},
                 Page::Settings=>self.settings(ui),
-            });
+            }); }
         });
     }
 }
